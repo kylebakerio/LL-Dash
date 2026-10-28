@@ -24,6 +24,38 @@ on your Node version, use `node --test test/*.test.js` instead.
 dashboard and stops the loaded model. See
 [terminal-client.md](terminal-client.md#notes).
 
+## Public repo and private material
+
+This repository is public. The machine it runs on also hosts a private coding
+benchmark, whose task prompts, hidden tests and grading notes must never be
+published. Since 2026-10-27 the two are kept apart by design rather than by
+care at push time:
+
+- **Only public history here.** Local `master` is the published `master`. The
+  author's lab notes, the dashboard tests built from real benchmark runs, and
+  the local history from before 2026-10-27 live in a separate private
+  repository next to this one, which has no public remote.
+- **Notes show up as symlinks.** A few notes the author keeps beside the code
+  (results logs, the experiment backlog the auto-queue reads) are symlinks into
+  the private repository. Their names are listed in `.gitignore`, and a symlink
+  only ever commits its target path, never the content.
+- **Tests.** `npm test` runs every test that ships with this repository. The
+  tests that need real run data are kept and run in the private repository.
+- **Hooks on the author's checkout** (through `core.hooksPath`; cloning does
+  not install them):
+  - A **pre-commit** hook refuses commits with a non-noreply author, any of the
+    private file names, or a symlink into the private repository.
+  - A **pre-push** hook allows only a fast-forward of `master`: no other
+    branch, no tags, no deletes or force pushes. It then scans everything the
+    push adds, both files and commit messages, against text drawn from the
+    benchmark's tasks. Any match outside a reviewed allowlist blocks the push.
+    It also blocks when the scan cannot run.
+
+If you run your own private benchmark against this dashboard, keep its material
+out of this tree the same way: in a separate repository, linked in if the
+dashboard needs to read it. [building-benchmark-tasks.md](building-benchmark-tasks.md)
+covers keeping a task set private in general.
+
 ## CSS and fonts
 
 `vendor/tailwind.css` is a prebuilt, purged Tailwind build. **A Tailwind class

@@ -369,7 +369,7 @@ vendor/                  Chart.js, marked, prebuilt Tailwind CSS, inlined fonts
 | [docs/building-benchmark-tasks.md](docs/building-benchmark-tasks.md) | Building and maintaining tasks for a private coding benchmark: prompts, hidden tests, validation, reading early passes and fails, keeping it private |
 | [docs/terminal-client.md](docs/terminal-client.md) | `dash-cli` overview ([dash-cli/README.md](dash-cli/README.md) is the full manual) |
 | [docs/public-site.md](docs/public-site.md) | The public results site, its static build and posts |
-| [docs/development.md](docs/development.md) | Tests, CSS and fonts, offline use, tools, HTTP API overview, project layout |
+| [docs/development.md](docs/development.md) | Tests, how this public repo is kept apart from private benchmark material, CSS and fonts, offline use, tools, HTTP API overview, project layout |
 | [API.md](API.md) | The HTTP and SSE contract |
 | [TOPOLOGY.md](TOPOLOGY.md) | Hardware model, profile portability, run labels, full configuration reference |
 
