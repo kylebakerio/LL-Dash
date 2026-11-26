@@ -202,8 +202,9 @@ export function derive(catalog, settingsIn, availability = {}, pending = {}, pro
         for (const g of cfgG) for (const [tid, u] of Object.entries(own(g.unfinished || {})))
             if (u && !cfg[tid] && (u.saved || 0) + (u.unknown || 0) > 0) { cfg[tid] = { ran: true, passed: false, pendingContinuation: true }; pendingContinuation.push(tid); }
         const a = pg ? adj.get(pg.key) : null;
-        // no fitted group yet: start from the fit's ability of its WEIGHTS (adj.models, the model at the baseline settings;
-        // its own facets are not mapped here), else the population's (abilityPrior), on the same centred scale
+        // no fitted group yet: start from the fit's ability of its WEIGHTS (adj.models: the model as run, its configs weighted
+        // by scored problems, since 2026-10-29; the new config's own facets are not mapped here), else the population's
+        // (abilityPrior), on the same centred scale
         let prior = null;
         if (!a) {
             const row = (catalog.models || []).find((x) => x && x.key === rowKey(catalog, spec.catalogKey));

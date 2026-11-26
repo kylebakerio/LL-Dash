@@ -31,6 +31,7 @@
         const q = url.indexOf('?');
         const p = q < 0 ? url : url.slice(0, q);
         if (p === '/api/stats') return { kind: 'stats', source: 'snapshot' };
+        if (p === '/api/home') return { kind: 'home', source: 'snapshot' };            // the home page's shortlist and cost panel (2026-11-19)
         if (p === '/api/posts') return { kind: 'posts', source: 'snapshot' };          // the post PAGES are in the build; the list must match them
         if (p === '/api/models/catalog') return { kind: 'catalog', source: 'snapshot' };
         if (p === '/api/model') return { kind: 'model', source: 'snapshot', key: q < 0 ? null : new URLSearchParams(url.slice(q + 1)).get('key') };
@@ -137,6 +138,7 @@
             if (route.kind === 'stats') return json(snap.stats || {});
             if (route.kind === 'posts') return json(snap.posts || []);
             if (route.kind === 'catalog') return origFetch(snap.catalog);
+            if (route.kind === 'home') return snap.home ? origFetch(snap.home) : json({ error: 'not in this build' }, 404);
             if (route.kind === 'model') {
                 const file = route.key && snap.models ? snap.models[route.key] : null;
                 return file ? origFetch(file) : json({ error: 'no such model' }, 404);

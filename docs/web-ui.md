@@ -86,24 +86,55 @@ The chat sends requests through `POST /api/chat`, a thin proxy to the model's
 
 The top of the sidebar holds the main launch choices:
 
-- the engine (`llama-server` or Strata);
+- the engine (`llama-server`, or "Strata · Maya": the config-file engines. Project Maya's `maya-*.json` configs, from
+  `dashboard.config.json` `mayaInstalls`, are listed in the same picker under their install);
 - saved profiles and the model picker;
 - a Hugging Face search;
 - the build;
 - the [device table](launching-models.md#devices-an-ordered-list);
 - the split mode;
 - once a worker is enabled, a transport label (LAN, Thunderbolt or internet).
-  It is recorded with each request.
+  It is recorded with each request;
+- the **Images** switch, for this launch only. It is off at every page load, profile load and engine switch, and it
+  is never saved in a profile.
+  - **llama-server:** it loads the projector from Template & vision (`--mmproj`). The projector stays in system RAM
+    unless you untick "projector in system RAM". That box can be unticked only when the launcher's VRAM estimate for
+    this launch says the card has room for the projector and a picture, with about 1 GB to spare. Otherwise it is
+    greyed out, and hovering it says why: how much VRAM is missing, or why there is no estimate. When it fits, hovering
+    gives the estimated headroom.
+  - **Strata:** it adds `--vision` and the CPU picture reader to a copy of the base config. Its "picture reader in
+    system RAM" box is always ticked and greyed out: Strata's GPU picture reader is untested on RDNA3.
+  - It is greyed out, with the missing file named, when the launch has no projector or no picture reader here. It is
+    hidden where the engine reads no pictures.
+- the **Projection** switch: the refusal-direction control vector for Qwen3.8-Flash-Next (Strata's "experimental speed
+  projection" vector; not a speed feature: the model declines far fewer requests). Off by default. Unlike Images it is
+  a setting: saved with a profile, restored on load, kept across an engine switch.
+  - **llama-server:** only on a build that has `--control-vector-mode` (a build with the control-vector projection
+    patch); stock llama.cpp and stock Avalon read "unavailable" with the reason.
+  - **Strata:** a copy of the base config, `<base>-esp.<version>.dash.json`, with `--cvec-mode project`. A base that
+    sets it itself shows "on in the base config".
+  - **Maya:** Maya's own refusal ablation: the config's direction file, with its ablation default on (`"ablate":
+    {"default": true}`) in a copy `<base>-ablate.<version>.<n>.dash.json`; the engine args are not changed. The detail
+    line says what the direction was fitted on (Maya-S24, thinking off) and that thinking may need a stronger
+    `--ablate-scale` (not offered here). A config that has it on already shows "on in the base config". A run with it is
+    its own row ("refusal ablation on").
+  - Greyed out, with the reason, for a model the vector was not made for. Turned on where it cannot be, it stays
+    clickable and the launch is refused, never run without it.
+  - A run with it is its own row ("projection on").
 
 Below those are collapsible groups. Each group's header shows a one-line
 summary of its settings:
 
-- **Strata config** (see [launching-models.md](launching-models.md#strata-engine-optional))
+- **Strata / Maya config** (see [launching-models.md](launching-models.md#strata-engine-optional)). For a Maya config
+  only Max context (and the Sampling group) applies; the Strata-only fields are hidden. A line under the picker gives
+  its model, the free memory its fixed RAM tier needs to launch (tier + headroom + margin) and what is free now, and a
+  launcher that cannot run. Its launch claims every card its config names and is refused while a queue item runs on one
+  of them, or while less memory than that is free ("launch anyway" lifts either, as for any launch).
 - **Runtime:** context, GPU layers, KV cache types, MoE CPU layers, flash
   attention
 - **Speculative decoding**
 - **Sampling**
-- **Template & vision**
+- **Template & vision:** the chat template and the image projector file that the Images switch loads
 - **Advanced:** extra arguments, the flag reference (parsed from the selected
   build's `--help`), and the launch-command preview
 

@@ -12,6 +12,7 @@ import { profileTag } from './src/launchconfig.js';
 import { isStrataConfig, profileModelLabel, profileListRows } from './src/launchplan.js';
 import { normalizeTopology } from './src/topology.js';
 import { portFromCommand, modelName, isLaunchableModel } from './src/format.js';
+import { startProfile, stopServer } from './src/startstop.js';
 
 // The TUI runs in the terminal's alternate screen buffer (like vim/btop) --
 // the mouse-click feature (src/mouse.js) needs the app to own a fixed,
@@ -273,9 +274,53 @@ tunnelCmd
     }
   });
 
+// start / stop (2026-11-24): launch a saved profile without the TUI -- the same request Launch mode sends -- and wait
+// until the model is ready (or say why it is not). `stop` stops the dashboard's model server.
+program
+  .command('start <profile>')
+  .description('Launch a saved profile (exact name, or a unique prefix) and wait until the model is ready')
+  .option('--force', 'start even if a benchmark job holds a card this needs', false)
+  .option('--anyway', 'start even if the dashboard says this machine cannot run the profile as saved', false)
+  .option('--no-wait', 'return as soon as the launch is accepted')
+  .option('--timeout <s>', 'seconds to wait for ready', '900')
+  .option('-s, --server <url>', 'Dashboard URL', null)
+  .option('--token <pw>', 'Tunnel-gate password', null)
+  .action(async (name, opts) => {
+    const client = await profileClient(opts);
+    const subscribe = (onEvent) => {
+      const c = new McClient(client.baseUrl, { token: client.token, onEvent });
+      c.connect();
+      return () => c.close();
+    };
+    try {
+      const r = await startProfile(client, name, { force: opts.force, anyway: opts.anyway, wait: opts.wait, subscribe, timeoutMs: Number(opts.timeout) * 1000 });
+      for (const n of r.notes || []) console.log(`note: ${n}`);
+      console.log(opts.wait ? `ready: ${r.name} (${r.config.modelPath}, ctx ${r.config.ctx})` : `launching: ${r.name}`);
+      process.exit(0);
+    } catch (err) {
+      console.error(`Failed: ${err.message}`);
+      process.exit(1);
+    }
+  });
+
+program
+  .command('stop')
+  .description("Stop the dashboard's model server")
+  .option('-s, --server <url>', 'Dashboard URL', null)
+  .option('--token <pw>', 'Tunnel-gate password', null)
+  .action(async (opts) => {
+    try {
+      await stopServer(await profileClient(opts));
+      console.log('stopping the model server');
+    } catch (err) {
+      console.error(`Failed: ${err.message}`);
+      process.exit(1);
+    }
+  });
+
 // Known subcommands; anything else is the TUI (so `llama-cli --server ...`
 // reaches the TUI instead of erroring as an unknown commander option).
-const KNOWN_SUBCOMMANDS = new Set(['models', 'profile', 'tunnel', 'livechat']);
+const KNOWN_SUBCOMMANDS = new Set(['models', 'profile', 'tunnel', 'livechat', 'start', 'stop']);
 const sub = process.argv[2];
 
 function flagServer() {
@@ -289,7 +334,7 @@ function flagServer() {
 
 if (!KNOWN_SUBCOMMANDS.has(sub)) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    console.error('llama-cli (TUI) requires a terminal. Use a subcommand (models, profile, tunnel, livechat) for non-interactive use.');
+    console.error('llama-cli (TUI) requires a terminal. Use a subcommand (models, profile, start, stop, tunnel, livechat) for non-interactive use.');
     process.exit(1);
   }
 

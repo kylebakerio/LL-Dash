@@ -5,6 +5,7 @@
 // its notes OPEN with [backlog] and do not say BACKBURNER; gaps are the reference row's problems the config's row has not
 // scored, hardest first, minus what the identity guard says is scored / waiting / queued; chunks per level x composite;
 // strongest config first; three launch failures stop a config; `never` rules; the field tier; and the real insert path.
+// The repeat tier (2026-11-05): no gap left to queue -> second attempts on once-scored problems, P(solve) closest to 0.5.
 // The queue's draft guard is tested on a temp database with an injected identity.
 const test = require('node:test');
 const assert = require('node:assert');
@@ -29,11 +30,12 @@ const grp = (key, dirs, problems) => ({ key, dirs, q: { scored: problems.length 
 const GROUPS = [grp('R', ['dR'], ['a', 'b', 'c', 'd', 'e', 'a@L3', 'm1', 'm2', 'old', 'a+bonus']), grp('X', ['dX'], ['a']), grp('Y', ['dY'], ['a', 'b', 'c', 'd', 'e', 'a@L3', 'm1', 'm2']), grp('Z', ['dZ'], ['a', 'b'])];
 const DIFF = new Map([['a', 0.1], ['b', 2.0], ['c', 1.0], ['d', 3.0], ['e', -1.0], ['a@L3', 2.5], ['m1', 1.5], ['m2', 0.5], ['old', 9], ['f', 4.0]]);
 const STRENGTH = { R: { strength: 52, lo: 0.48 }, X: { strength: 50, lo: 0.40 }, Y: { strength: 61, lo: 0.57 }, Z: { strength: 49, lo: 0.45 } };
-async function stubL() {
+// also the fit's own P(solve) (pSolve, on meanB 0 and a = 1): an entry with a theta has odds (the repeat tier, 11-05)
+async function stubL({ groups = GROUPS, diff = DIFF, strength = STRENGTH } = {}) {
     const real = await LB();
-    return { problemOf: real.problemOf, strengthRank: real.strengthRank,
+    return { problemOf: real.problemOf, strengthRank: real.strengthRank, pSolve: real.pSolve,
         overviewView: () => ({ keepQ: null, keepT: null }), overviewCatalog: (cat) => ({ models: cat.models || [] }),
-        fitFor: () => ({ qAll: GROUPS, adj: { get: (k) => STRENGTH[k] || null, taskDifficulty: DIFF } }) };
+        fitFor: () => ({ qAll: groups, adj: { get: (k) => strength[k] || null, taskDifficulty: diff, meanB: 0 } }) };
 }
 const T = (id, lane, launch, extra = {}) => ({ id, kind: 'run', lane, runner: 'opencode', model: 'm', launch_cmd: launch, timeout_s: 7200, env: { CODEBENCH_DEVICES: 'ROCm0', CODEBENCH_PROMPT_LEVEL: 'L3', CODEBENCH_CONTINUE_FROM: 'x' }, notes: '', ...extra });
 function stubQueue({ active = [], items = {}, guard = () => ({}), dirs = {}, last = {}, lanes = [] } = {}) {
@@ -103,7 +105,7 @@ test('floor: gaps against the reference row, hardest first, minus scored / waiti
     // hardest first: d (3.0, L2) ; a@L3 (2.5) ; m1+m2 composites (1.5, 0.5) -- b waits, c scored, e queued, a ran
     assert.deepStrictEqual(rows, [['L2', false, ['d']], ['L3', false, ['a']], ['L2', true, ['m1', 'm2']]]);
     const comp = r.items.find((x) => x.composite);
-    assert.strictEqual(comp.fields.timeout_s, 10800);
+    assert.strictEqual(comp.fields.timeout_s, 28800);   // composites: 8 h (Kyle 2026-11-25)
     assert.ok(/"task":false/.test(comp.fields.env.OPENCODE_CONFIG_CONTENT));
     const l3 = r.items.find((x) => x.level === 'L3');
     assert.strictEqual(l3.fields.env.CODEBENCH_PROMPT_LEVEL, 'L3');
@@ -200,4 +202,143 @@ test('queue: draftGuard -- scored / waiting from the identity, queued from activ
     assert.strictEqual(q.freeLabel('p4'), 'p4-r2');
     assert.strictEqual(q.lastFinished('local-gpu').length, 0);
     q.close();
+});
+
+test('floor: a template whose weights are not on disk is not fed (-m, and --native / --pack inside a Strata config)', async () => {
+    // 11-04: the Flash-Next UD-Q4_K_XL template's GGUF had moved to the cold disk (11-02); its floor items 1611/1612 failed at
+    // launch ("missing model shard"), the runner paused local-gpu for 6 h, and card-handoff had cleared ROCm1 for them.
+    const L = await stubL();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'floorw-'));
+    const here = path.join(tmp, 'here.gguf'); fs.writeFileSync(here, '');
+    const gone = path.join(tmp, 'gone-00001-of-00004.gguf');
+    const cfg = path.join(tmp, 'strata-gone.json');
+    fs.writeFileSync(cfg, JSON.stringify({ exe: here, args: ['--pack', tmp, '--native', gone, '--spec', '3'] }));
+    assert.deepStrictEqual(AQ.launchWeights(`/x/queue-serve.sh ${cfg}`), [cfg, tmp, gone]);
+    assert.deepStrictEqual(AQ.launchWeights(`/x/llama-server -m ${here} -c 131072 -md ${gone}`), [here]);
+    assert.deepStrictEqual(AQ.launchWeights('X-CMD'), []);
+    assert.deepStrictEqual(AQ.launchWeights('$STOCK -m $QWEN38_27B_UD_Q4_K_XL -c 131072'), []);   // the runner expands $VARs
+    const items = { ...ITEMS, 2: T(2, 'local-gpu', `/x/queue-serve.sh ${cfg}`), 3: T(3, 'local-gpu', `/x/llama-server -m ${gone}`), 6: T(6, 'local-gpu', `/x/llama-server -m ${here}`) };
+    const dirs = { ...DIRS, [items[2].launch_cmd]: ['dX'], [items[3].launch_cmd]: ['dX'], [items[6].launch_cmd]: ['dX'] };
+    const s = SETTINGS({ lanes: { 'local-gpu': [{ id: 'strata-gone', template: 2 }, { id: 'llama-gone', template: 3 }, { id: 'here', template: 6 }] } });
+    const r = AQ.planFloor({ settings: s, queue: stubQueue({ items, dirs }), catalog: { taskMeta: meta }, L }).lanes[0];
+    const why = Object.fromEntries(r.skipped.filter((x) => !x.tier).map((x) => [x.config, x.reason]));
+    assert.match(why['strata-gone'], /weights missing: .*gone-00001-of-00004\.gguf/);
+    assert.match(why['llama-gone'], /weights missing: .*gone-00001-of-00004\.gguf/);
+    assert.ok(!why.here && r.items.length > 0 && r.items.every((it) => it.config === 'here'));
+    // a laptop lane's -m is a path on the laptop: not checked here
+    const lap = { ...items, 7: T(7, 'laptop-4090', `/x/laptop-llama-server.py -m ${gone}`) };
+    const r2 = AQ.planFloor({ settings: SETTINGS({ lanes: { 'laptop-4090': [{ id: 'lap', template: 7 }] } }), queue: stubQueue({ items: lap, dirs: { ...dirs, [lap[7].launch_cmd]: ['dX'] } }), catalog: { taskMeta: meta }, L }).lanes[0];
+    assert.ok(r2.items.length > 0 && !r2.skipped.some((x) => /weights missing/.test(x.reason)));
+    fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+// ---- the repeat tier (2026-11-05) ----------------------------------------------------------------------------------------
+// 11-04/11-05: every desktop config had run all its gaps, planFloor said "nothing to add" every 10 min, and local-gpu and
+// local-rocm1 sat empty 4.5-7 h. Approved fix: when no gap is left to queue on a lane, second attempts on problems a config
+// has scored once, predicted pass closest to 0.5 first. Row W has scored every problem (b twice); at theta 2.2 (meanB 0,
+// a = 1): a .891, b .550, c .769, d .310, e .961, a@L3 .426, m1 .668, m2 .846, f .142, g .057 (e and g near-certain).
+const RDIFF = new Map([...DIFF, ['g', 5.0]]);
+const RMETA = { ...meta, g: { repo: 'club-app' } };
+const ALLP = ['a', 'b', 'c', 'd', 'e', 'a@L3', 'm1', 'm2', 'f', 'g', 'a+bonus'];
+const wgrp = (key, dirs) => { const g = grp(key, dirs, ALLP); g.tasks.b.attempts = 2; return g; };
+const RGROUPS = [...GROUPS, wgrp('W', ['dW']), grp('V', ['dV'], ALLP)];
+const RSTRENGTH = { ...STRENGTH, W: { strength: 70, lo: 0.62, theta: 2.2 }, V: { strength: 40, lo: 0.30, theta: 0.5 } };
+const RITEMS = { ...ITEMS, 8: T(8, 'local-gpu', 'W-CMD'), 9: T(9, 'local-rocm1', 'W-CMD'), 10: T(10, 'local-gpu', 'V-CMD') };
+const RDIRS = { ...DIRS, 'W-CMD': ['dW'], 'V-CMD': ['dV'] };
+const RL = (strength = RSTRENGTH) => stubL({ groups: RGROUPS, diff: RDIFF, strength });
+const ONLY_W = { 'local-gpu': [{ id: 'w', label: 'W', template: 8 }] };
+
+test('floor: no gap left on the lane -> repeat rows, P(solve) closest to 0.5 first; 2+ attempts, near-certain and queued problems skipped', async () => {
+    const L = await RL();
+    // the identity has scored every one of them (that is what a repeat is); c is already queued at the config
+    const q = stubQueue({ items: RITEMS, dirs: RDIRS, guard: (f, tasks) => ({ scored: tasks, queued: ['c'] }) });
+    const r = AQ.planFloor({ settings: SETTINGS({ lanes: ONLY_W }), queue: q, catalog: { taskMeta: RMETA }, L }).lanes[0];
+    assert.strictEqual(r.action, 'fill');
+    assert.ok(['reference', 'field'].every((tier) => r.skipped.some((x) => x.config === 'w' && x.tier === tier && x.reason === 'no gaps')));
+    assert.ok(r.items.length && r.items.every((x) => x.tier === 'repeat' && x.repeat === true && x.config === 'w'));
+    // one kind a chunk, the most uncertain chunk first: a@L3 (.426) ; m1 m2 composites (.668 .846) ; d f (.310 .142) ; a (.891)
+    assert.deepStrictEqual(r.items.map((x) => [x.level, x.composite, x.tasks]), [['L3', false, ['a']], ['L2', true, ['m1', 'm2']], ['L2', false, ['d', 'f']], ['L2', false, ['a']]]);
+    const all = r.items.flatMap((x) => x.tasks);
+    for (const t of ['b', 'c', 'e', 'g']) assert.ok(!all.includes(t), `${t} is not repeated`);   // b 2 attempts; c queued; e g near-certain
+    assert.deepStrictEqual(r.items[2].odds, ['0.31', '0.14']);
+    assert.deepStrictEqual(r.items[2].difficulty, ['3.00', '4.00']);   // the gap rows' shape too
+    // the template's env through floorEnv, THEN the rerun permit (floorEnv strips the template's own)
+    assert.ok(r.items.every((x) => x.fields.env.CODEBENCH_ALLOW_RERUN === '1' && x.fields.env.CODEBENCH_DOCS === 'off' && !('CODEBENCH_CONTINUE_FROM' in x.fields.env)));
+    assert.strictEqual(r.items[0].fields.env.CODEBENCH_PROMPT_LEVEL, 'L3');
+    assert.ok(!('CODEBENCH_PROMPT_LEVEL' in r.items[2].fields.env));
+    assert.strictEqual(r.items[1].fields.timeout_s, 28800);   // composites: 8 h (Kyle 2026-11-25)
+    assert.ok(/"task":false/.test(r.items[1].fields.env.OPENCODE_CONFIG_CONTENT));
+    assert.match(r.reason, /no gaps left on this lane: 4 repeat row\(s\)/);
+    // floor.repeats false: the tier is off
+    const off = AQ.planFloor({ settings: SETTINGS({ lanes: ONLY_W, repeats: false }), queue: q, catalog: { taskMeta: RMETA }, L }).lanes[0];
+    assert.strictEqual(off.action, 'none'); assert.strictEqual(off.items.length, 0);
+});
+test('floor: while the gap tiers still queue something on the lane there are no repeat rows', async () => {
+    const L = await RL();
+    // x has gaps: only gap rows, even with room left over (topUpHours 100) and w gap-free on the same lane
+    const s = SETTINGS({ topUpHours: 100, lanes: { 'local-gpu': [{ id: 'w', template: 8 }, { id: 'x', template: 2 }] } });
+    const r = AQ.planFloor({ settings: s, queue: stubQueue({ items: RITEMS, dirs: RDIRS }), catalog: { taskMeta: RMETA }, L }).lanes[0];
+    assert.strictEqual(r.action, 'fill');
+    assert.ok(r.items.length && r.items.every((x) => x.config === 'x' && x.tier !== 'repeat' && !x.repeat && !('CODEBENCH_ALLOW_RERUN' in x.fields.env)));
+    assert.match(r.reason, /gaps against the REF row, hardest first/);
+    // x's gaps all held by a row already (queued at its identity): nothing new from the gap tiers, so w gets repeats
+    const q2 = stubQueue({ items: RITEMS, dirs: RDIRS, guard: (f, tasks) => (f.launch_cmd === 'X-CMD' ? { queued: tasks } : { scored: tasks }) });
+    const r2 = AQ.planFloor({ settings: s, queue: q2, catalog: { taskMeta: RMETA }, L }).lanes[0];
+    assert.ok(r2.items.length && r2.items.every((x) => x.config === 'w' && x.tier === 'repeat'));
+});
+test('floor: repeat configs go in floor.lanes order (not strength); the next one only when the first has no repeat left', async () => {
+    // v (weaker) is listed first: it gets the repeats. v at theta 0.5: a .599, b .182, c .378, e .818, a@L3 .119, m1 .269, m2 .5
+    const s = SETTINGS({ topUpHours: 1, lanes: { 'local-gpu': [{ id: 'v', template: 10 }, { id: 'w', template: 8 }] } });
+    const q = stubQueue({ items: RITEMS, dirs: RDIRS, guard: (f, tasks) => ({ scored: tasks }) });
+    const r = AQ.planFloor({ settings: s, queue: q, catalog: { taskMeta: RMETA }, L: await RL() }).lanes[0];
+    assert.ok(r.items.length && r.items.every((x) => x.config === 'v'));
+    assert.deepStrictEqual(r.items[0].tasks, ['m2', 'm1']);   // the composites first: m2 at .5, then m1 (.269)
+    // every problem near-certain for v (theta -5): w's repeats, and the reason v had none
+    const r2 = AQ.planFloor({ settings: s, queue: q, catalog: { taskMeta: RMETA }, L: await RL({ ...RSTRENGTH, V: { strength: 5, lo: 0.01, theta: -5 } }) }).lanes[0];
+    assert.ok(r2.items.length && r2.items.every((x) => x.config === 'w'));
+    assert.match(r2.skipped.find((x) => x.config === 'v' && x.tier === 'repeat').reason, /near-certain/);
+});
+test('floor: one pass never plans the same repeat twice, even for one identity on two lanes', async () => {
+    const L = await RL();
+    const q = stubQueue({ items: RITEMS, dirs: RDIRS, guard: (f, tasks) => ({ scored: tasks }) });
+    const s = SETTINGS({ topUpHours: 1, lanes: { 'local-gpu': [{ id: 'w', template: 8 }], 'local-rocm1': [{ id: 'w1', template: 9 }] } });
+    const res = AQ.planFloor({ settings: s, queue: q, catalog: { taskMeta: RMETA }, L });
+    const by = Object.fromEntries(res.lanes.map((x) => [x.lane, x.items.map((i) => [i.level, i.composite, i.tasks])]));
+    // 1 h each: local-gpu a@L3 (0.5 h) + m1 m2 (1 h); local-rocm1 the next ones, d c -- not the same problems again
+    assert.deepStrictEqual(by['local-gpu'], [['L3', false, ['a']], ['L2', true, ['m1', 'm2']]]);
+    assert.deepStrictEqual(by['local-rocm1'], [['L2', false, ['d', 'c']]]);
+});
+test('floor: the real pass inserts repeat rows as fill-in, with CODEBENCH_ALLOW_RERUN=1 and their tasks, in a real queue database; the next pass queues none twice', async () => {
+    const L = await RL();
+    const dir = fs.mkdtempSync(path.join(TMP, 'qr-'));
+    fs.writeFileSync(path.join(dir, 'vars.env'), 'STOCK=/bin/llama-server\n');
+    const real = createQueue({ dbPath: path.join(dir, 'bench.sqlite'), envFiles: [path.join(dir, 'vars.env')], identity: null, harnessConfig: () => null });
+    // the identity says every task is scored: the rows must still be inserted WITH their tasks
+    const q = { ...stubQueue({ items: RITEMS, dirs: RDIRS, guard: (f, tasks) => ({ scored: tasks }) }), insert: (f, o) => real.insert(f, o) };
+    const s = SETTINGS({ lanes: ONLY_W });
+    const res = await AQ.floor({ dryRun: false }, { queue: q, settings: s, catalog: async () => ({ taskMeta: RMETA }), L });
+    const rows = res.lanes[0].inserted.map((x) => real.get(x.id));
+    assert.strictEqual(rows.length, 4);
+    for (const row of rows) {
+        assert.strictEqual(JSON.parse(row.env_json).CODEBENCH_ALLOW_RERUN, '1');
+        assert.ok(JSON.parse(row.tasks_json).length > 0);
+        assert.match(row.label, /^floor-w-rep-l[23](-comp)?-\d{8}-\d$/);   // card-handoff's fill-in: label floor-*, notes [floor]
+        assert.match(row.notes, /^\[floor\] /);
+        assert.match(row.notes, /no gaps left on this lane: repeat attempts on the most uncertain problems/);
+        assert.match(row.notes, /Config copied from item 8\./);
+        assert.ok(row.created_by === 'planner' && row.status === 'pending' && row.lane === 'local-gpu' && row.kind === 'run');
+    }
+    assert.deepStrictEqual(rows.map((r) => JSON.parse(r.tasks_json)), [['a'], ['m1', 'm2'], ['d', 'c'], ['f', 'a']]);
+    assert.match(rows[0].label, /^floor-w-rep-l3-/); assert.match(rows[1].label, /^floor-w-rep-l2-comp-/);
+    // NEXT PASS, lane still short: the rows hold their tasks at the identity (ALLOW_RERUN is not identity), and a repeated
+    // problem is no gap -- nothing is queued again
+    const held = rows.map((r) => ({ id: r.id, lane: r.lane, status: 'pending', est: { hours: 0.25 }, tasks: JSON.parse(r.tasks_json), env: JSON.parse(r.env_json) }));
+    const heldTasks = (f) => held.filter((h) => (h.env.CODEBENCH_PROMPT_LEVEL || 'L2') === (f.env.CODEBENCH_PROMPT_LEVEL || 'L2')).flatMap((h) => h.tasks);
+    const q2 = stubQueue({ active: held, items: RITEMS, dirs: RDIRS, guard: (f, tasks) => ({ scored: tasks, queued: heldTasks(f) }) });
+    const r2 = AQ.planFloor({ settings: s, queue: q2, catalog: { taskMeta: RMETA }, L }).lanes[0];
+    assert.strictEqual(r2.hours, 1);
+    assert.strictEqual(r2.action, 'none');
+    assert.ok(['reference', 'field'].every((tier) => r2.skipped.some((x) => x.config === 'w' && x.tier === tier && x.reason === 'no gaps')));
+    assert.match(r2.skipped.find((x) => x.tier === 'repeat').reason, /queued/);
+    real.close();
 });

@@ -7,9 +7,9 @@
 // Where results recorded per-case hidden-test outcomes (score.fail_to_pass.cases, since
 // 2026-09-25; GET /api/codebench/cases?task=), a goals x runs matrix says which goals each model
 // passed. The reference fix is never fetched or shown: it is the answer itself.
-import { esc, fmtDur, fmtN, statusChip, answeredChip, overflowChip, unfinishedChip, api, harnessLabel, scaffoldBit } from '../benchmarks/util.js';
+import { esc, fmtDur, fmtN, fmtDate, statusChip, answeredChip, overflowChip, unfinishedChip, conditionalChip, api, harnessLabel, scaffoldBit } from '../benchmarks/util.js';
 import { renderTaskPanel, matchCase } from '../benchmarks/transcript.js';
-import { createLeaderboard, weightsOf, configText, ctxText, showPopover, problemOf, LEVEL_MIN_CONFIGS, DIFFICULTY_BANDS, difficultyBand } from '../shared/leaderboard.js';
+import { createLeaderboard, weightsOf, configText, ctxText, showPopover, problemOf, LEVEL_MIN_CONFIGS, DIFFICULTY_BANDS, difficultyBand, pSolve, bugsText } from '../shared/leaderboard.js';
 import { costPerSolve } from './charts.js';
 
 /**
@@ -43,7 +43,12 @@ function outcome(t) {
 // passing run of it outgrew the context window and carried on (display only)
 const resultChip = (o, t) => (o.unfinished ? unfinishedChip(t.unfinished) : o.partial
     ? `<span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-yellow-900/40 text-amber-300" title="passed ${t.passes} of ${t.attempts} scored runs">pass ${t.passes}/${t.attempts}</span>`
-    : statusChip(o.chip)) + (o.unfinished ? '' : answeredChip(t && t.answered) + overflowChip(t && t.overflowed, t && t.passes) + unfinishedChip(t && t.unfinished));
+    : statusChip(o.chip)) + (o.unfinished ? '' : answeredChip(t && t.answered) + overflowChip(t && t.overflowed, t && t.passes)
+        // a run that failed answered "Yes, please do so." in a follow-up (2026-11-21): dark green when it passed; counted as a
+        // pass once tools/conditional-verdict.py stamps the source (2026-11-22)
+        + conditionalChip(t && t.conditional, t ? Math.max(0, (t.attempts || 0) - (t.passes || 0)) : 0) + unfinishedChip(t && t.unfinished))
+        // a composite's bugs fixed over its scored runs (2026-11-25): "23/27 bugs" -- the Leaderboard's credit for it; the runs in the hover
+        + (!o.unfinished && t && t.bugs && t.bugs.of > 0 ? ` <span class="text-[10px] font-mono text-gray-400" title="${esc(`bugs fixed: ${bugsText(t.bugs)}; the Leaderboard counts a composite by its share of bugs fixed`)}">${t.bugs.fixed}/${t.bugs.of} bugs</span>` : '');
 const card = (label, value, sub, title) => `
     <div class="card !p-4" ${title ? `title="${esc(title)}"` : ''}>
         <div class="text-[10px] uppercase tracking-wider text-gray-500">${esc(label)}</div>
@@ -113,6 +118,105 @@ async function loadCases(id) {
     const hit = casesCache.get(id);
     if (!hit || Date.now() - hit.at > CASES_TTL) casesCache.set(id, { at: Date.now(), p: api(`/api/codebench/cases?task=${encodeURIComponent(id)}`).catch((e) => ({ error: e.message })) });
     return casesCache.get(id).p;
+}
+
+// ---- EVERY RUN OF IT (2026-10-27, Kyle: "clicking on the rows of the attempts on the task page should ideally open up the
+// data we would have seen on the completed task during the live run (transcript, stats, etc)" and "the task page should
+// include the odds of success for each attempt in those rows"). GET /api/codebench/attempts?task= (lib/codebench.js
+// listTaskRuns): one line per run of the problem, under the row it counts in; a click opens Live on that run (ctx.openRun ->
+// #bench/codebench/live/<dir>/<file>: live.js viewTask, the task-snapshot the Live view draws a finished task from), and
+// the browser's Back comes back here. Cached like the case scan; an error is asked again next time.
+const runsCache = new Map();
+function loadRuns(id) {
+    const hit = runsCache.get(id);
+    if (!hit || Date.now() - hit.at > CASES_TTL) {
+        const p = api(`/api/codebench/attempts?task=${encodeURIComponent(id)}`).catch((e) => ({ error: e.message }));
+        runsCache.set(id, { at: Date.now(), p });
+        p.then((j) => { if (j && j.error && runsCache.get(id) && runsCache.get(id).p === p) runsCache.delete(id); });
+    }
+    return runsCache.get(id).p;
+}
+
+/**
+ * Which row each run counts in, by battery dir as the goals matrix files a run: a config's `dirs`. A dir two configs share
+ * (a battery whose server changed part-way) goes to the config that ran this problem in it. runs: listTaskRuns; groups: the
+ * chart groups ({key, dirs, members: [{c: {dirs, tasks, diagnostics, unfinished}}]}); id: the problem.
+ * -> { byKey: Map group key -> its runs, oldest first; none: the runs no group claims }.
+ */
+export function runsByGroup(runs, groups, id) {
+    const claim = new Map();   // dir -> { key, strong }
+    for (const g of groups || []) {
+        const add = (d, strong) => { const c = claim.get(d); if (!c || (strong && !c.strong)) claim.set(d, { key: g.key, strong }); };
+        for (const x of g.members || []) {
+            const c = (x && x.c) || {};
+            const ran = !!((c.tasks && c.tasks[id]) || (c.diagnostics && c.diagnostics[id]) || (c.unfinished && c.unfinished[id]));
+            for (const d of c.dirs || []) add(d, ran);
+        }
+        for (const d of g.dirs || []) add(d, false);
+    }
+    const byKey = new Map(), none = [];
+    for (const r of runs || []) {
+        const c = claim.get(r.dir);
+        if (!c) { none.push(r); continue; }
+        if (!byKey.has(c.key)) byKey.set(c.key, []);
+        byKey.get(c.key).push(r);
+    }
+    for (const l of byKey.values()) l.sort((a, b) => ((a.ran_at || 0) - (b.ran_at || 0)) || ((a.run || 1) - (b.run || 1)));
+    return { byKey, none };
+}
+
+/**
+ * A row's chance of passing problem `pid`, predicted by the page's fit (ctx.adj, difficultyAdjusted: a Map group key ->
+ * {theta, strength, n} carrying the problem maps): leaderboard.js pSolve at the row's ability, the one P(solve) Live's odds
+ * column reads too (lib/liveodds.js). -> {p, strength, n}, or null: no fit, a row the fit has no ability for, a problem
+ * not in it (a diagnostic task). The fit as it stands, not leave-one-out: the row's own runs of the problem are in it.
+ */
+export function rowChance(adj, key, pid) {
+    const a = adj && typeof adj.get === 'function' ? adj.get(key) : null;
+    const p = a && a.theta != null ? pSolve(adj, a.theta, pid) : null;
+    return p == null || !Number.isFinite(p) ? null : { p, strength: a.strength ?? null, n: a.n ?? null };
+}
+const CHANCE_WHAT = 'chance of a pass predicted by the current fit';
+/** The tooltip of a chance: what it is, whose and on what, or why there is none. */
+export function chanceTitle(c, label, pid, { diagnostic = false, unscored = false } = {}) {
+    if (!c) return `${CHANCE_WHAT}: none — ${diagnostic ? 'a diagnostic task is not in the fit' : `the fit has no ${pid} or no ability for this row`}`;
+    return `${CHANCE_WHAT}: ${Math.round(c.p * 100)}% for ${label} on ${pid}${c.strength != null ? ` (strength ${c.strength.toFixed(1)}${c.n != null ? ` over ${c.n} scored tasks` : ''})` : ''}. `
+        + 'The fit as it stands now, the row\'s own runs of this problem included (not leave-one-out); every run of one row shows the same number.'
+        + (unscored ? ' A prompt-level problem not scored yet: its difficulty is estimated from its own results, outside the joint fit.' : '');
+}
+export const chanceChip = (c, title) => (c
+    ? `<span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-gray-800 text-gray-200" title="${esc(title)}">${Math.round(c.p * 100)}%</span>`
+    : `<span class="font-mono text-gray-600" title="${esc(title)}">—</span>`);
+const kTok = (v) => (v == null || !Number.isFinite(Number(v)) ? '—' : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1000 ? `${Math.round(v / 1000)}k` : String(Math.round(v)));
+const HELD_NOTE = { unfinished: 'unfinished: the run stopped to ask a question that was never answered with the original prompt — counted nowhere until it is',
+    superseded: 'superseded: a continuation of this session replaced it — counted nowhere, shown as history' };
+
+/**
+ * The run list's table: sections = [{ label, sub, chip (the row's result chip), chance, chanceTitle, runs, more }] in the
+ * board's order, then `none` (runs in no row). clickable: a run line carries data-run-dir / data-run-task.
+ */
+export function runsTableHtml(sections, none, { clickable = false } = {}) {
+    const th = (t, right, title) => `<th class="${right ? 'text-right' : 'text-left'} px-2 py-1 font-medium"${title ? ` title="${esc(title)}"` : ''}>${t}</th>`;
+    const line = (r, chance, cTitle) => {
+        const notCounted = r.held ? HELD_NOTE[r.held] || r.held : r.excluded ? 'excluded: not a model answer (the harness or the server failed it), so not an attempt' : '';
+        return `<tr class="border-b border-gray-800/50${clickable ? ' hover:bg-gray-800/40 cursor-pointer' : ''}" data-run-dir="${esc(r.dir)}" data-run-task="${esc(r.task)}"${clickable ? ' title="open this run in Live: its transcript, plan, stats, goals and scored result"' : ''}>
+            <td class="px-2 py-1 font-mono text-[10px] text-indigo-300"><div class="truncate max-w-[220px]" title="${esc(r.dir)}/${esc(r.task)}">${esc(r.dir)}${r.run > 1 ? ` <span class="text-gray-400">#${r.run}</span>` : ''}</div></td>
+            <td class="px-2 py-1 font-mono text-gray-400 whitespace-nowrap">${fmtDate(r.ran_at)}</td>
+            <td class="px-2 py-1 whitespace-nowrap">${r.held ? `<span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-gray-800 text-gray-400">${esc(r.held)}</span>` : statusChip(r.status, r.status_derived)}${notCounted ? ` <span class="text-[10px] text-gray-500" title="${esc(notCounted)}">not counted</span>` : ''}</td>
+            <td class="px-2 py-1 text-right">${chanceChip(chance, cTitle)}</td>
+            <td class="px-2 py-1 text-right font-mono">${fmtDur(r.wall_s)}</td>
+            <td class="px-2 py-1 text-right font-mono whitespace-nowrap" title="tokens in ${esc(fmtN(r.tokens_in))} / out ${esc(fmtN(r.tokens_out))}">${kTok(r.tokens_in)} / ${kTok(r.tokens_out)}</td>
+            <td class="px-2 py-1 text-right font-mono">${r.tool_calls ?? '—'}</td>
+        </tr>`;
+    };
+    const head = (label, sub, chip) => `<tr class="border-b border-gray-800/50"><td colspan="7" class="px-2 pt-2 pb-1"><span class="text-gray-100 font-medium">${esc(label)}</span>${chip ? ' ' + chip : ''}${sub ? ` <span class="text-[10.5px] text-gray-500 font-mono">${esc(sub)}</span>` : ''}</td></tr>`;
+    const body = sections.map((s) => head(s.label, s.sub, s.chip)
+        + (s.runs.length ? s.runs.map((r) => line(r, s.chance, s.chanceTitle)).join('') : '<tr><td colspan="7" class="px-2 py-1 text-[10px] text-gray-500">no run of it found on disk for this row</td></tr>')
+        + (s.more ? `<tr><td colspan="7" class="px-2 py-1 text-[10px] text-gray-500">${esc(s.more)}</td></tr>` : '')).join('')
+        + (none.length ? head('Not in any row on this page', 'a battery no row counts: a model the Results page does not list (no run of it scored), or a run held out of every count') + none.map((r) => line(r, null, `${CHANCE_WHAT}: none — this run is in no row of the fit`)).join('') : '');
+    return `<div class="overflow-x-auto"><table class="w-full text-[11px]"><thead><tr class="text-gray-500 border-b border-gray-800">
+        ${th('battery')}${th('started')}${th('result')}${th('chance', true, `${CHANCE_WHAT}: the run's row (its config) on this problem, the same for every run of a row`)}${th('wall', true)}${th('tok in / out', true, 'input / output tokens of the run')}${th('tools', true)}
+        </tr></thead><tbody class="text-gray-300">${body}</tbody></table></div>`;
 }
 
 // Markdown's first paragraph as one plain sentence or three: no headings, code ticks, links, emphasis.
@@ -276,6 +380,11 @@ export function renderTask(root, ctx) {
               <button type="button" data-task-rows="all" class="${toggle('all')}">all configs</button></div></div>
           <div id="mt-board"></div>
         </div>
+        <div id="mt-runs" class="card !p-4">
+          <div class="text-[13.5px] font-semibold text-gray-100">Every run of it</div>
+          <div class="text-[10px] text-gray-500 mb-2">One line per run, under the row above it counts in (the same rows${level !== 'L2' ? `, prompt ${esc(level)} runs only` : ''}).${ctx.openRun ? ' Click a run to open it in Live as it stood when it finished: transcript, plan, stats, goals and the scored result. Back returns here.' : ''} Chance: the ${CHANCE_WHAT} for the run's row on this problem. Excluded and unfinished runs are listed, marked not counted.</div>
+          <div data-runs-body class="text-xs text-gray-500">reading the runs…</div>
+        </div>
         <div id="mt-goals" class="hidden card !p-4"></div>
 
         <div class="grid grid-cols-1 gap-3">
@@ -306,9 +415,18 @@ export function renderTask(root, ctx) {
     const picked = ctx.rows === 'all'
         ? all.map((e) => ({ ...e, others: byW.get(weightsOf(e.g.m)) }))
         : [...byW.values()].map((list) => ({ ...list[0], others: list }));
+    // each row's chance on this problem (on the sibling its result is filed under, for such a row): the board's column and
+    // every one of its runs below
+    const chanceOpts = { diagnostic: !!(meta && meta.diagnostic), unscored: !!(meta && meta.unscored) };
+    const chanceOf = (e) => {
+        const pid = e.via || id, label = ctx.rows === 'all' ? (e.g.label || e.g.m.display) : e.g.m.display;
+        const c = rowChance(ctx.adj, e.g.key, pid);
+        return { c, title: chanceTitle(c, label, pid, chanceOpts) };
+    };
     const rows = picked.map((e) => {
         const { g, t, o, via } = e;
         const a = t.assertionsAll || t.assertions;
+        const ch = chanceOf(e);
         return {
             key: g.key,
             label: ctx.rows === 'all' ? (g.label || g.m.display) : g.m.display,
@@ -324,6 +442,7 @@ export function renderTask(root, ctx) {
                 tokens: { v: o.order < 3 && t.tokens_out > 0 ? t.tokens_out : null },
                 tools: { v: o.order < 3 ? t.tool_calls : null },
                 assertions: { v: o.order < 3 && a && a.total ? a : null, note: t.assertionsAll ? `summed over ${t.assertionsAll.runs} run(s)` : null },
+                chance: { v: ch.c ? `${Math.round(ch.c.p * 100)}%` : null, sort: ch.c ? ch.c.p : null, note: ch.title },
                 date: { v: day(t.ran_at), sort: t.ran_at || null },
             },
             n: t.attempts || 0,
@@ -340,16 +459,54 @@ export function renderTask(root, ctx) {
             { id: 'tokens', label: 'tok out', kind: 'int', dir: 'asc', title: 'output tokens (mean of the runs that passed, else of the scored runs)' },
             { id: 'tools', label: 'tools', kind: 'num', dir: 'asc', title: 'tool calls (same runs as tokens)' },
             { id: 'assertions', label: 'assertions', kind: 'xy', dir: 'desc', title: 'hidden-test assertions passed / total, summed over the runs that record them' },
+            { id: 'chance', label: 'chance', kind: 'text', dir: 'desc', title: `${CHANCE_WHAT}: this row's config on this problem (P(solve) at its fitted ability; the fit as it stands now, its own runs included). Every run of the row is listed under "Every run of it" below.` },
             { id: 'date', label: 'last run', kind: 'text', dir: 'desc', title: 'when the latest run of it started' },
         ],
         defaultSort: 'wall',
-        note: `One row per ${ctx.rows === 'all' ? 'config' : 'set of weights, under its best config on this task'} (configs grouped as on the overview's quality charts). Solved first, then fastest. Excluded runs (OVERFLOW, KILLED, PROVIDER_ERROR …) are not answers: a row whose every run was excluded sits at the bottom. Click a row for its config and a link to the model.`,
+        note: `One row per ${ctx.rows === 'all' ? 'config' : 'set of weights, under its best config on this task'} (configs grouped as on the overview's quality charts). Solved first, then fastest. Excluded runs (OVERFLOW, KILLED, PROVIDER_ERROR …) are not answers: a row whose every run was excluded sits at the bottom. Click a row for its config and a link to the model; each of its runs is a line under "Every run of it" below, which opens that run in Live.`,
         emptyText: 'No model has run this task yet.',
         highlight: ctx.highlight || null,
         rowDetail: (r) => goalsLine(r) + `<div class="mb-2 pb-1 border-b border-gray-800"><span class="font-mono">${esc(id)}</span>: ${resultChip(r._o, r._t)}${r._t.wall_s ? ` · ${fmtDur(r._t.wall_s)}` : ''}${r._t.tokens_out ? ` · ${fmtN(Math.round(r._t.tokens_out))} tok` : ''}</div>` + ctx.detailHtml(r._g, r._others),
         onRow: (r) => ctx.openModel(r._g.m.key),
     });
     board.setRows(rows);
+
+    // ---- every run of it, under the row it counts in, in the board's default order; a line opens Live on that run ----
+    const runsBody = root.querySelector('#mt-runs [data-runs-body]');
+    // problem -> the groups whose runs of it are listed: this problem's, and a sibling's for a row whose result is filed under it
+    const asks = new Map([[id, []]]);
+    for (const e of all) { const p = e.via || id; if (!asks.has(p)) asks.set(p, []); asks.get(p).push(e.g); }
+    (async () => {
+        const probs = [...asks.keys()];
+        const got = await Promise.all(probs.map((p) => loadRuns(p)));
+        if (!runsBody.isConnected) return;   // another task, or the rows toggle drew the page again
+        const first = got[0] || {};
+        if (first.error) {
+            runsBody.innerHTML = `The run list is not available: ${esc(first.error)}${/unknown codebench route/.test(first.error) ? ' (this dashboard process does not serve GET /api/codebench/attempts yet: it comes with a restart)' : ''}.`;
+            return;
+        }
+        const byKey = new Map(); let none = [];
+        probs.forEach((p, i) => {
+            const j = got[i];
+            if (!j || j.error || !Array.isArray(j.runs)) return;
+            const r = runsByGroup(j.runs, asks.get(p), p);
+            for (const [k, l] of r.byKey) byKey.set(k, l);
+            if (p === id) none = r.none;
+        });
+        const order = (e) => e.o.order * 1e9 + (e.o.order < 3 && e.t.wall_s > 0 ? e.t.wall_s : 1e8);
+        const sections = picked.slice().sort((a, b) => (order(a) - order(b)) || String(a.g.m.display).localeCompare(String(b.g.m.display))).map((e) => {
+            const ch = chanceOf(e);
+            // "best per model": the runs of the weights' other configs are not this row's; say how many there are
+            const others = ctx.rows === 'all' ? 0 : e.others.filter((x) => x.g.key !== e.g.key).reduce((n, x) => n + (byKey.get(x.g.key) || []).length, 0);
+            return { label: ctx.rows === 'all' ? (e.g.label || e.g.m.display) : e.g.m.display,
+                sub: [shortCfg(e.g.c), e.via ? `result filed under ${e.via}` : null].filter(Boolean).join(' · '),
+                chip: resultChip(e.o, e.t), chance: ch.c, chanceTitle: ch.title, runs: byKey.get(e.g.key) || [],
+                more: others ? `+${others} run${others === 1 ? '' : 's'} of its other configs: rows "all configs" lists them under their own config` : null };
+        });
+        runsBody.className = '';
+        runsBody.innerHTML = sections.length || none.length ? runsTableHtml(sections, none, { clickable: !!ctx.openRun }) : 'No run of it on disk.';
+        if (ctx.openRun) runsBody.querySelectorAll('tr[data-run-dir]').forEach((tr) => tr.addEventListener('click', () => ctx.openRun(tr.dataset.runDir, tr.dataset.runTask)));
+    })();
 
     // ---- the task context and the per-goal matrix, once run.py --show and the case scan answer ----
     const dirGroup = new Map();

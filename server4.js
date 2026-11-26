@@ -34,7 +34,11 @@ const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 const ROOT_DIR = path.join(__dirname, '..');
-const PORT = 3000;
+// Port and bind address (lib/listen.js, 2026-11-24): env LLDASH_PORT / LLDASH_HOST, else dashboard.config.json `port` /
+// `listenHost`, else 3000 on every interface. Read here, before the config loader runs, because PORT is used at load time.
+const { listenSettings, isModelLoadedLine } = require('./lib/listen');
+const LISTEN = listenSettings(process.env, (() => { try { return JSON.parse(require('fs').readFileSync(path.join(__dirname, 'dashboard.config.json'), 'utf8')); } catch { return {}; } })());
+const PORT = LISTEN.port;
 const MAX_BODY_SIZE = 10 * 1024 * 1024; // 10MB payload limit to prevent OOM
 // /api/chat alone gets a much higher ceiling: llama.cpp's native input_video/
 // input_audio content types (see the CHAT PROXY handler) carry a whole media
@@ -210,6 +214,9 @@ const telemetryModel = require('./lib/telemetry');
 const benchDb = require('./lib/db');
 const historyMerge = require('./lib/history'); // History's CSV + bench.sqlite merge (2026-09-30, Kyle)
 const mmprojModel = require('./lib/mmproj');
+const imagesModel = require('./lib/images');   // 2026-11-13: the launcher's per-launch Images switch (projector / Strata picture reader)
+const projfitModel = require('./lib/projfit');   // 2026-11-13: does the projector fit on the card for this launch (a VRAM estimate)
+const projectionModel = require('./lib/projection');   // 2026-11-21: the launcher's Projection switch (the refusal-direction control vector)
 const ModelName = require('./ui/shared/modelname.js'); // model display names (split suffix dropped), shared with the browser and dash-cli
 const modelScan = require('./lib/modelscan');     // GET /api/models: the gguf files under the model roots (split models once, at their total size)
 const webFetch = require('./lib/webfetch');
@@ -259,6 +266,8 @@ const topologyModel = require('./lib/topology');   // this machine's cards (iden
 const pathsModel = require('./lib/paths');         // ~ / ${ROOT} / modelsRoot in dashboard.config.json and profile paths
 const deviceProbe = require('./lib/deviceprobe');  // when a --list-devices probe may run, and what is served when it may not
 const launchGuard = require('./lib/launchguard');   // which running queue items sit on a card a launch needs
+const profileFiles = require('./lib/profilefiles');   // 2026-11-11: a saved profile whose model / Strata weights are gone reads unavailable
+const launchEnvModel = require('./lib/launchenv');   // 2026-11-11: a dashboard launch's environment defaults (the queue's LLAMA_ARG_CTX_CHECKPOINTS=4)
 const reqTally = require('./lib/reqtally').createTally();   // what asks this server for what (GET /api/debug/requests, 2026-10-22)
 const reqSamples = require('./lib/reqsamples');   // every request's telemetry series, the queue lanes' too, kept in bench.sqlite (2026-10-22)
 const gateModel = require('./lib/gate');          // the tunnel gate's login: a wrong password's answer (remoteAccess.failRedirect), the page's script
@@ -277,6 +286,7 @@ async function aqCatalog() {
 }
 const aqRefillTimer = autoqueueModel.startRefillTimer({ catalog: aqCatalog });
 const strataModel = require('./lib/strata'); // Strata engine (Qwen3.8-Flash-Next IQ3_XXS / coder IQ1_M): base configs + GUI-override merge, launched via queue-serve.sh
+const mayaModel = require('./lib/maya');     // 2026-11-21: Project Maya configs (dashboard.config.json mayaInstalls), launched on the Strata engine path
 codebenchModel.broadcast = (payload) => { const data = JSON.stringify({ state: serverState, model: currentModel, isRpc, log: '', error: '', loadStartTime, startedAt: serverStartedAt, finalLoadTime, launchCommand: currentLaunchCommand, launchConfig: currentLaunchConfig, codebench: JSON.parse(payload) }); for (const c of clients) { try { c.write(`event: codebench\ndata: ${data}\n\n`); } catch { /* reaped by the heartbeat */ } } }; // named SSE event (browser onmessage never sees it; lib/sweep.js skips non-`data:` frames) wrapped in the normal state envelope so dash-cli, which reads every data: line as state, is not blanked by it
 // lib/runlabel.js names no card itself: ids are named from each record's machine, this machine's device list, then
 // dashboard.config.json `deviceNames` (set in loadDashboardConfig) for cards that have left the machine. The device
@@ -633,6 +643,34 @@ function withStrataNeeds(cfg, args) {
     const needs = cfg.needs && typeof cfg.needs === 'object' ? cfg.needs : {};
     return (Number(needs.minCards) || 1) >= want ? cfg : { ...cfg, needs: { ...needs, minCards: want } };
 }
+// PROJECT MAYA (2026-11-21, lib/maya.js). A Maya config rides the Strata engine path, so its launch claims the cards its
+// config's "gpu" names (both XTX for Maya-M: strataPlanDevices and withStrataNeeds read the same list, and a queue item on
+// either card is CARD_BUSY) -- and, unlike a Strata config, a FIXED RAM tier (MAYA_GLM_RAM_GB) the engine pins whatever is
+// free. withMayaNeeds adds what must be free now to the launch gate's needs (lib/topology.js needs.memAvailableMib, judged
+// against memAvailableMib() at /api/start): an UNAVAILABLE_HERE with the numbers, which only an explicit "launch anyway"
+// (allowUnavailable) lifts.
+// The Maya config a launch's arguments name: { cfgPath, cfg, install }, or null for any other launch.
+function mayaLaunchOf(args) {
+    const cfgPath = (args || []).map(String).find((x) => /\.json$/.test(x));
+    if (!cfgPath) return null;
+    let cfg = null;
+    try { cfg = mayaModel.readConfig(cfgPath); } catch { return null; }
+    const install = mayaModel.installOf(cfgPath, cfg);
+    return install ? { cfgPath, cfg, install } : null;
+}
+// `needs` with the free memory a Maya launch must find (its tier + headroom + margin); untouched for any other launch.
+function withMayaNeeds(needs, args) {
+    const m = mayaLaunchOf(args);
+    const need = m ? mayaModel.ramNeed(m.cfg, m.install) : null;
+    if (!need) return needs;
+    const base = needs && typeof needs === 'object' ? needs : {};
+    return { ...base, memAvailableMib: Math.max(Number(base.memAvailableMib) || 0, need.needMib),
+        memWhy: `Maya's RAM tier MAYA_GLM_RAM_GB ${need.ramGib} + headroom MAYA_GLM_RAM_HEADROOM_GB ${need.headroomGib} + margin ${need.marginGib} GiB` };
+}
+// MemAvailable now, in MiB (/proc/meminfo); null when it cannot be read (the gate then judges no free memory).
+function memAvailableMib(read = () => fsSync.readFileSync('/proc/meminfo', 'utf8')) {
+    try { const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(String(read())); return m ? Number(m[1]) / 1024 : null; } catch { return null; }
+}
 // Every saved profile's fit on this machine: { <name>: { status, reason, placement } } (lib/topology.js availability).
 function profileAvailability(doc) {
     const out = {};
@@ -651,6 +689,10 @@ function profileAvailability(doc) {
             }
             // the device list re-pointed at this machine, for a client to load instead of the saved one
             if (devices && (status === 'moved' || status === 'substitute')) out[name].devices = devices;
+            // its model file or Strata weights are not here (deleted, or moved to cold storage with no link): it cannot
+            // start whatever the cards say (lib/profilefiles.js, 2026-11-11)
+            const missing = profileFiles.missingProfileFiles(cfg);
+            if (missing.length) out[name] = profileFiles.unavailableFor(out[name], missing);
         } catch (err) { out[name] = { status: 'ready', reason: '', placement: null }; }
     }
     return out;
@@ -1081,16 +1123,38 @@ async function pollLaneEngines() {
 (function laneEngineTick() {
     pollLaneEngines().catch(() => {}).finally(() => setTimeout(laneEngineTick, LANE_ENGINE_POLL_MS).unref());
 })();
+// The dashboard's own server as one more record on the lanes answer (2026-11-02, lib/lanetps.js ownServerLane): while
+// a model this dashboard launched is up, its port and engine (a guess from the launch, then what answers on the port).
+let ownEngineProbe = { key: null, engine: null, at: 0 };
+function ownServerTarget() {
+    if (serverState !== 'ready' || !llamaProcess) return null;
+    const port = portFromLaunchCommand();
+    const key = `own:${llamaProcess.pid}:${port}`;
+    const guess = (currentLaunchConfig && currentLaunchConfig.engine === 'strata') || /queue-serve\.sh/.test(currentLaunchCommand) ? 'Strata' : 'llama';
+    if (ownEngineProbe.key !== key || (!ownEngineProbe.engine && Date.now() - ownEngineProbe.at > 30000)) {
+        const probe = { key, engine: null, at: Date.now() };
+        ownEngineProbe = probe;
+        engineAt(port).then((e) => { if (ownEngineProbe === probe) probe.engine = e; }).catch(() => {});
+    }
+    return { lane: laneTps.OWN_LANE, itemId: key, port, engine: ownEngineProbe.engine || guess };
+}
+function ownServerRecord(own, now) {
+    const devs = (lastServerTelemetry && lastServerTelemetry.stats && lastServerTelemetry.stats.devices) || [];
+    const gpu = laneTps.joinCardLabels(devs.filter((d) => (d.host || 'local') === 'local').map((d) => d.label));
+    const model = modelNameFromPath(currentModel) || (currentModel ? path.basename(String(currentModel)) : null);
+    return laneTps.ownServerLane({ engine: own.engine, port: own.port, gpu, model, sample: laneSamples.get(own.lane), stdout: liveProgress, now });
+}
 function lanesLive() {
     const now = Date.now();
     const info = laneInfo();
     const local = laneTps.busyLocalLanes(info);
+    const own = ownServerTarget();
     const keep = new Set();
     const release = () => { for (const r of lanesWanted) if (!keep.has(r)) { r.setWanted(false); lanesWanted.delete(r); } };
     // One busy lane is reported too (2026-10-01): a queue lane serving off :8080 (the 3060's :18381) is invisible
     // to the single-server path, so with only that lane busy the cards read 0.0 while it generated. `combined`
     // still needs 2+ (lib/lanetps.js combine), which is what tells the browser to sum.
-    if (local.length < 1) { release(); laneEngineTargets = []; return { combined: false, at: now, lanes: [] }; }
+    if (local.length < 1 && !own) { release(); laneEngineTargets = []; return { combined: false, at: now, lanes: [], totals: laneTps.totalsOf([]) }; }
     const targets = [];
     const lanes = local.map((lane) => {
         const item = info.running[lane], runtime = info.runtimes[lane] || {};
@@ -1110,6 +1174,11 @@ function lanesLive() {
             enginePort: probed.port || null, ports: lanePortsMap.get(lane) || [],
             tap: info.taps[lane], connected: relay.connected(), ...laneTps.laneRates(meter.rates(now), laneSamples.get(lane), now) };
     });
+    // The dashboard's own server (2026-11-02), unless a queue lane's engine IS that server (then it is shown once, as the lane).
+    if (own && !lanes.some((l) => l.enginePort && l.enginePort === own.port)) {
+        targets.push(own);
+        lanes.push(ownServerRecord(own, now));
+    }
     laneEngineTargets = targets;
     release();   // a lane that finished its item since the last poll
     return { at: now, ...laneTps.combine(lanes) };
@@ -1139,8 +1208,12 @@ function lanesForMonitor() {
     return (L.lanes || []).map((l) => {
         const item = info.running[l.lane] || {};
         const c = laneTaskCtx(l.lane, item.id) || {};
+        // `shown` (2026-10-29): what every view shows for this lane (lib/lanetps.js shownRates) -- the telemetry tick's
+        // `totals` and dash-cli's TOKENS rows are its sum, as the sidebar's are on the lanes answer
         return { lane: l.lane, label: l.label, gpu: l.gpu || null, engine: l.engine || null, item: l.item || null, model: l.model || null,
+            ...(l.own ? { own: true } : {}),   // the dashboard's own server (2026-11-02)
             phase: l.phase || 'idle', gen: l.gen || 0, prefill: l.prefill || 0, progress: l.progress ?? null, connected: !!l.connected,
+            shown: l.shown || laneTps.shownRates(l),
             runner: c.runner || null, task: c.task || null, index: c.index ?? null, total: c.total ?? null };
     });
 }
@@ -1243,7 +1316,7 @@ setInterval(() => {
     try {
         lanesPolledAt = Date.now();   // keep the lane engine sampler going (the telemetry loop does too)
         const L = lanesLive();
-        const lanes = (Array.isArray(L.lanes) ? L.lanes : []).map((l) => ({ lane: l.lane, card: l.gpu, engine: l.engine || null,
+        const lanes = (Array.isArray(L.lanes) ? L.lanes : []).filter((l) => !l.own).map((l) => ({ lane: l.lane, card: l.gpu, engine: l.engine || null,
             phase: l.phase || 'idle', gen: l.gen || 0, prefill: l.prefill || 0, progress: l.progress ?? null, battery: l.item || null,
             read: l.lastReadTps || 0, readN: l.lastReadN || 0 }));   // the last sizeable prefill, for a card that is generating
         const running = [], items = {};
@@ -1924,6 +1997,9 @@ function buildLlamaArgs(config, { mapModelPath, deviceArgs }) {
             args.push('--no-mmproj-offload');
         }
     }
+    // PROJECTION (2026-11-21, lib/projection.js): the refusal-direction control vector, on a build that has
+    // --control-vector-mode only; this launch is refused with the reason anywhere else. Off (the default): nothing added.
+    if (projectionModel.wanted(config.projection)) args.push(...launchProjectionArgs(config));
     const loadMode = toNonEmptyString(config.loadMode);
     if (loadMode) args.push('-lm', loadMode);
     const verbosity = toFiniteNumber(config.verbosity);
@@ -1961,7 +2037,8 @@ function buildLlamaArgs(config, { mapModelPath, deviceArgs }) {
 // clients that still send deviceA/deviceB/rpcTarget/tensorSplit are converted.
 function resolveLaunchCommand(config) {
     if (config.engine === 'strata') {
-        const r = strataModel.resolveLaunch(config.strataBase, config);
+        // `images: true` (the launcher's Images switch) is passed as the option, never read from the overrides (lib/strata.js)
+        const r = strataModel.resolveLaunch(config.strataBase, config, { images: config.images === true });
         const tokens = tokenizeCommand(r.command);
         const command = tokens[0];
         const args = tokens.slice(1);
@@ -1983,6 +2060,68 @@ function resolveLaunchCommand(config) {
     const draft = config.specDraftDevice && plan.idMap[config.specDraftDevice];
     const args = buildLlamaArgs(draft ? { ...config, specDraftDevice: draft } : config, { mapModelPath, deviceArgs });
     return { command, args, plan };
+}
+
+// Whether a launch config can read pictures here (the launcher's Images switch, 2026-11-13, lib/images.js): a Strata
+// config by its base file, a llama-server launch by its projector path and its build. null without a base file.
+function launchImages(config) {
+    const c = config || {};
+    if (c.engine === 'strata') {
+        if (!c.strataBase) return null;
+        // a Maya config (2026-11-21): the launcher offers no pictures for it (lib/maya.js resolveLaunch refuses images)
+        if (mayaModel.isMayaConfig(c.strataBase)) {
+            return { engine: 'maya', supported: false, available: false, projector: null, bytes: null, reader: null, model: null, missing: [], expected: null,
+                reason: 'the launcher offers no pictures for Maya configs', cost: '', costLine: '' };
+        }
+        return imagesModel.strataSupport(strataModel.readConfig(c.strataBase), { basePath: c.strataBase });
+    }
+    return imagesModel.llamaSupport(c, { buildKnows: (flag) => buildSupportsFlag(c.build, flag) });
+}
+
+// Whether a launch config can take the projection here (the launcher's Projection switch, 2026-11-21, lib/projection.js):
+// a Strata config by its base file and engine, a llama-server launch by its build (the option's text in the binary, never
+// --help), the vector (dashboard.config.json `projection`) and the model it serves. Never throws: null without a base
+// file, else an answer whose `reason` says why not. `wanted` echoes the config's own switch.
+function launchProjection(config) {
+    const c = config || {};
+    try {
+        if (c.engine === 'strata') return c.strataBase ? strataModel.projectionSupport(c.strataBase, { wanted: projectionModel.wanted(c.projection) }) : null;
+        let binary = null;
+        try { binary = getLlamaServerBinary(c.build); } catch { binary = null; }
+        const build = getLlamaServerBuilds().find((b) => b && b.id === c.build) || null;
+        return projectionModel.llamaSupport(c, { binary, buildId: (build && build.id) || c.build || null, note: build && build.projectionNote });
+    } catch (err) {
+        return { engine: c.engine === 'strata' ? 'strata' : 'llama-server', supported: false, available: false, wanted: projectionModel.wanted(c.projection), reason: `could not be checked (${err.message})` };
+    }
+}
+// The flags buildLlamaArgs adds for a launch with the switch on; throws the reason when this launch cannot take them.
+function launchProjectionArgs(config) {
+    const info = launchProjection(config);
+    if (!info || !info.available) throw new Error(`Projection: ${(info && info.reason) || 'not available for this launch'}`);
+    return info.flags;
+}
+
+// "Projector on the card" for a llama-server launch the preview resolved (2026-11-13, Kyle: "grey out the 'projector on
+// the card' image option when it doesn't fit, with a tooltip on hover explaining why"; lib/projfit.js). Adds `onCard` to
+// the `images` answer when this launch can read pictures. The card's size is the build's cached --list-devices (never a
+// probe; totalMib, not freeMib, so a queue item on the card when the probe ran does not count). Never throws: a failed
+// estimate is an `onCard` that greys the card out. The command is not touched.
+function withOnCard(images, command, args) {
+    if (!images || images.engine !== 'llama-server' || !images.available) return images;
+    let onCard;
+    try {
+        const binary = /(^|\/)llama-server$/.test(String(command || '')) ? command : null;
+        const detected = cachedDetected(binary) || [];
+        const topology = currentTopology(binary);
+        onCard = projfitModel.llamaOnCard({
+            args, projectorBytes: images.bytes,
+            cardMib: (id) => { const d = detected.find((x) => x && x.id === id); return d && d.totalMib > 0 ? d.totalMib : null; },
+            cardLabel: (id) => { const c = topologyModel.cardOfId(topology, id); return c ? c.label : null; },
+        });
+    } catch (err) {
+        onCard = { fits: false, estimated: false, reason: `the estimate failed (${err.message})`, title: `On the card is not offered: the VRAM estimate failed (${err.message}). Keep the projector in system RAM.` };
+    }
+    return { ...images, onCard };
 }
 
 // The card(s) an engine with its own launcher (Strata) runs on: the cards its `--gpu` list names by position, else the
@@ -2127,7 +2266,8 @@ function isRecoverableLoadOom(line) {
 // always omitted, since a direct spawn has nothing extra to tear down; kept
 // as a hook for whatever future launch path might need one.
 function spawnLlamaProcess(command, args, { cwd, onErrorCleanup } = {}) {
-    const proc = spawn(command, args, { cwd: cwd || ROOT_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    // the queue's environment defaults (lib/launchenv.js: 4 context checkpoints, as every queue item runs)
+    const proc = spawn(command, args, { cwd: cwd || ROOT_DIR, env: launchEnvModel.launchEnv(process.env), stdio: ['ignore', 'pipe', 'pipe'] });
 
     // Line-buffering to prevent regex misses when stdout chunks split a single
     // log line across multiple 'data' events (item 7)
@@ -2162,7 +2302,7 @@ function spawnLlamaProcess(command, args, { cwd, onErrorCleanup } = {}) {
                 serverState = 'loading';
                 broadcastState();
             }
-            else if (line.includes('llama_server: model loaded') || line.startsWith('ready: http://')) {
+            else if (isModelLoadedLine(line) || line.startsWith('ready: http://')) {   // lib/listen.js: also newer builds' `server_run_i: model loaded`
                 // 'ready: http://' is the Strata engine's serve/server.py up-line -- same state
                 // transition as llama-server's model-loaded line, since a strata launch goes
                 // through /api/start's rawCommand branch too.
@@ -2811,13 +2951,17 @@ function startTelemetryLoop() {
         // Every open lane request's series takes this tick's record of its lane (lib/reqsamples.js).
         try { laneRequests.tick(lanesLiveFull, (lane) => laneDeviceReadings(lane, stats), Date.now()); } catch { /* best-effort */ }
         const genTpsNow = liveProgress.genTps ?? (externalSource && externalSource.busy ? externalSource.genTps : null);
-        lastServerTelemetry = { t: Date.now(), stats, lanes,
+        // `totals` (2026-10-29): the sidebar's numbers for THESE lanes (lib/lanetps.js totalsOf, the sum of each lane's
+        // `shown`) -- dash-cli's TOKENS rows print them while a lane is busy, next to its line of the same lanes.
+        lastServerTelemetry = { t: Date.now(), stats, lanes, totals: laneTps.totalsOf(lanes),
             live: { genTps: genTpsNow ?? null, prefillTps: liveProgress.prefillTps ?? null, prefillProgress: liveProgress.prefillProgress ?? null } };
         sendTick('telemetry', lastServerTelemetry);   // the browsers' sidebars (LIVE TICKS): the same body GET /api/telemetry/latest returns
         // Full-screen telemetry charts read this (lib/telemetryhistory.js). Gen t/s: the managed server's
         // live rate while a request runs, else an external (queue) server's while it is busy.
         try {
-            telemetryHistory.push(stats, { genTps: genTpsNow, prefillTps: liveProgress.prefillTps ?? null, lanes }, lastServerTelemetry.t);
+            // the own server's record (2026-11-02) carries its stdout prefill already: not a second reading of the same read
+            const ownListed = lanes.some((l) => l.own);
+            telemetryHistory.push(stats, { genTps: genTpsNow, prefillTps: ownListed ? null : (liveProgress.prefillTps ?? null), lanes }, lastServerTelemetry.t);
         } catch { /* history is best-effort; never break the sampler */ }
         // Also record while a model is loading: on a VRAM-tight rig the load
         // window (VRAM climbing, power/temp ramp) is real signal, and skipping
@@ -2899,24 +3043,14 @@ async function pollExternalSlots() {
     externalSource.busy = !!out.ctx?.busy;
     externalSource.nCtx = out.ctx?.limit ?? externalSource.nCtx;
     externalSource.idTask = out.state.req ? out.state.req.taskId : externalSource.idTask;
-    if (out.prefill) externalSource.prefillTps = +out.prefill.instTps.toFixed(2);   // else keep the tap's last exact rate
+    if (out.prefill && Number.isFinite(out.prefill.instTps)) externalSource.prefillTps = +out.prefill.instTps.toFixed(2);   // else keep the tap's last exact rate
     if (typeof liveChat !== 'undefined' && liveChat.setWanted) liveChat.setWanted(true);
     externalSource.genTps = out.gen ? +out.gen.instTps.toFixed(2) : null;
     if (out.state.last) externalSource.last = out.state.last;
 
-    // Same line shapes as the stdout parser's broadcasts above.
-    if (out.prefill) {
-        const p = out.prefill;
-        broadcastState(`PREFILL_PROGRESS:${p.progress.toFixed(2)}:${p.cumTps != null ? p.cumTps.toFixed(2) : ''}:${p.nTokens}:${p.instTps.toFixed(2)}`);
-    }
-    if (out.gen) {
-        const g = out.gen;
-        broadcastState(`GEN_PROGRESS:${g.avgTps.toFixed(2)}:${g.instTps.toFixed(2)}:${g.nDecoded}`);
-    }
-    // Context every tick while busy; once on adoption and on the busy->idle edge otherwise.
-    if (out.ctx && (externalSource.busy || wasBusy || adopted)) {
-        broadcastState(`CTX_LIVE:${out.ctx.used}:${out.ctx.limit}:${externalSource.busy ? 1 : 0}`);
-    }
+    // Same line shapes as the stdout parser's broadcasts above (lib/slots.js progressLines: a prefill whose fraction is
+    // unknown sends no PREFILL_PROGRESS line -- formatting its null fraction here threw on every such step until 2026-11-24).
+    for (const line of slotsModel.progressLines(out, { busy: externalSource.busy, wasBusy, adopted })) broadcastState(line);
     return EXTERNAL_SLOTS_POLL_MS;
 }
 
@@ -3119,6 +3253,9 @@ async function logCompletedRequest(timing, samples, completedAt, { config: cfgPa
             model: (cfg.modelPath || '').split('/').pop(),
             promptTps: timing.promptTps, genTps: timing.genTps,
             promptTokens: timing.promptTokens, genTokens: timing.genTokens,
+            // the slot's tokens when it finished (llama's "stop processing: n_tokens"; 2026-11-24): Monitor's tooltip shows it as
+            // "context at end" -- promptTokens counts only the NEW tokens, so new + generated is not the context
+            depthEnd: timing.depthEnd ?? null,
             wallTime: timing.wallTimeS,
             draftAcceptRate: timing.draftAcceptRate ?? null,
             draftAccepted: timing.draftAccepted ?? null,
@@ -3482,7 +3619,7 @@ const server = http.createServer(async (req, res) => {
             }
             const tags = Array.isArray(body.tags) ? body.tags : String(body.tags || '').split(',').map((x) => x.trim()).filter(Boolean);
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-            return res.end(require('./public/posts').previewHtml({ title: body.title || '(untitled)', date: body.date || '', tags, body: body.body || '', draft: body.draft !== false }));
+            return res.end(require('./public/posts').previewHtml({ slug: String(body.slug || ''), title: body.title || '(untitled)', date: body.date || '', tags, body: body.body || '', draft: body.draft !== false }));
         }
         // Combined live t/s across local GPU lanes (lanesLive above). 2026-10-01. Since 2026-10-22 the browser gets it
         // on its status stream (`event: lanes`) and asks here only while that stream is quiet.
@@ -3754,7 +3891,7 @@ const server = http.createServer(async (req, res) => {
                     const t = Date.parse(r.completed_at);
                     if (!(t >= from && t <= to)) continue;
                     dbPoints.push(historyMerge.chartPoint(t, r.model_path ? r.model_path.split('/').pop() : null,
-                        r.prefill_tps, r.gen_tps, r.prompt_tokens, r.gen_tokens));
+                        r.prefill_tps, r.gen_tps, r.prompt_tokens, r.gen_tokens, { depthStart: r.depth_start, depthEnd: r.depth_end, dbId: r.id }));
                 }
                 const body = historyMerge.buildRangeResponse({
                     csvPoints: historyMerge.sliceRange(csvAll, from, to), dbPoints, from, to, max, extent, defaultWin, view,
@@ -3765,6 +3902,22 @@ const server = http.createServer(async (req, res) => {
                 res.writeHead(500, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: String(err && err.message || err) }));
             }
+        }
+
+        // GET /api/logs/request?db=<requests.id> | ?run=<benchmarks.csv run_id> (2026-11-24): ONE request as a
+        // /api/logs/recent row. The History chart -> table link (Kyle: "a link to scroll down to the corresponding entry
+        // below") opens a point's details with it when its row is not loaded in Recent Requests (that table pages the
+        // newest runs). A CSV request is read from its bench.sqlite copy (live / csv-import rows keep the CSV run_id).
+        else if (req.url.startsWith('/api/logs/request?') && req.method === 'GET') {
+            const q = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1));
+            const id = /^\d+$/.test(q.get('db') || '') ? Number(q.get('db')) : null;
+            const run = q.get('run') || '';
+            let r = null;
+            try { r = id != null ? ((benchDb.requestsByIds([id]) || [])[0] || null) : (run ? benchDb.requestByCsvRunId(run) : null); }
+            catch { r = null; }
+            if (!r) { res.writeHead(404, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: 'no such request' })); }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ row: historyMerge.dbRowToRecentRow(r) }));
         }
 
         // --- RECENT COMPLETED REQUESTS (Monitor Mode backfill) ---
@@ -4336,6 +4489,23 @@ const server = http.createServer(async (req, res) => {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ ok: true, name }));
         }
+        else if (req.url === '/api/opencode/anchor' && req.method === 'GET') {
+            // state of the opencode-compaction-anchor switch (lib/anchor.js; the Launch
+            // page's checkbox and the benchmark sandbox both treat it as the single source)
+            const anchor = require('./lib/anchor');
+            let st; try { st = anchor.state(); } catch (e) { st = { installed: false, problem: String(e && e.message || e) }; }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify(st));
+        }
+        else if (req.url === '/api/opencode/anchor' && req.method === 'POST') {
+            const anchor = require('./lib/anchor');
+            let body; try { body = JSON.parse(await parseBody(req)); } catch (e) { res.writeHead(400); return res.end(JSON.stringify({ error: 'Invalid JSON' })); }
+            try {
+                const st = anchor.apply(!!body.enabled);
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify(st));
+            } catch (e) { res.writeHead(400); return res.end(JSON.stringify({ error: String(e && e.message || e) })); }
+        }
         else if (req.url.startsWith('/api/profiles/') && req.method === 'DELETE') {
             const name = decodeURIComponent(req.url.slice('/api/profiles/'.length).split('?')[0]);
             const doc = await loadProfilesDoc();
@@ -4488,6 +4658,9 @@ const server = http.createServer(async (req, res) => {
                 // (prompt levels, probes, the hidden tests' case titles, the expected failure modes).
                 if (cbPath === '/api/codebench/task' && req.method === 'GET') return cbJson(200, await codebenchModel.getTaskInfo(cbQ.get('id') || ''));
                 if (cbPath === '/api/codebench/cases' && req.method === 'GET') return cbJson(200, { task: cbQ.get('task') || '', results: codebenchModel.listTaskCases(cbQ.get('task') || '') });
+                // The task page's run list (2026-10-27): every run of one problem (`T`, `T@L3`, `T+bonus`) across the result dirs,
+                // each opening in Live by its dir + result file (lib/codebench.js listTaskRuns)
+                if (cbPath === '/api/codebench/attempts' && req.method === 'GET') return cbJson(200, { task: cbQ.get('task') || '', runs: codebenchModel.listTaskRuns(cbQ.get('task') || '') });
                 // Side experiments (Bench -> codebench -> Experiments): result JSONs carrying a verify-on-fail block. Never part of mainline scoring.
                 if (cbPath === '/api/codebench/experiments/verify' && req.method === 'GET') return cbJson(200, { rows: codebenchModel.listVerifyRuns() });
                 // Battery control per harness/CONTROL.md: the UI writes <out>/control.json, run.py
@@ -4658,17 +4831,24 @@ const server = http.createServer(async (req, res) => {
         else if (req.url === '/api/preview-command' && req.method === 'POST') {
             let body;
             try { body = JSON.parse(await parseBody(req)); } catch (e) { res.writeHead(400); return res.end(JSON.stringify({ error: 'Invalid JSON' })); }
+            // `images` (2026-11-13, lib/images.js): whether this launch can read pictures, with what, and why not. Additive.
+            let cfg = null, images = null, projection = null;
+            try { cfg = pathsModel.expandProfile(body, pathCtx); images = launchImages(cfg); } catch { images = null; }
+            // `projection` (2026-11-21, lib/projection.js): whether this launch can take the projection, and why not. Additive.
+            try { projection = launchProjection(cfg || pathsModel.expandProfile(body, pathCtx)); } catch { projection = null; }
             try {
-                const { command, args, plan } = resolveLaunchCommand(pathsModel.expandProfile(body, pathCtx));
+                const { command, args, plan } = resolveLaunchCommand(cfg || pathsModel.expandProfile(body, pathCtx));
+                // `images.onCard` (2026-11-13, lib/projfit.js): whether the projector fits on the card for THIS command. Additive.
+                images = withOnCard(images, command, args);
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 // placement / splitMode / status (2026-10-12): the launch in words for this machine ("2x RX 7900 XTX, 1:1"),
                 // how it is split, and whether its devices were re-pointed (lib/topology.js). Additive.
                 const topology = currentTopology(/(^|\/)llama-server$/.test(String(command || '')) ? command : null);
                 return res.end(JSON.stringify({ command: formatCommand(command, args), devices: plan.devices, warnings: plan.warnings, busy: launchBusy(command, args, plan.devices),
-                    placement: topologyModel.placementLabel(plan.devices, topology), splitMode: plan.splitMode || null, status: plan.status || 'ready', signature: topology.signature }));
+                    placement: topologyModel.placementLabel(plan.devices, topology), splitMode: plan.splitMode || null, status: plan.status || 'ready', signature: topology.signature, images, projection }));
             } catch (err) {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ command: '', error: err.message }));
+                return res.end(JSON.stringify({ command: '', error: err.message, images, projection }));
             }
         }
 
@@ -4687,19 +4867,43 @@ const server = http.createServer(async (req, res) => {
             // what --kv takes; `overrideKeys` = the override fields this server merges (2026-10-17: + pipeline windows,
             // resident budget, gpu, layer split, stage trim, kernel copy).
             const installs = strataModel.installs().map((i) => ({ dir: i.dir, version: i.version, label: i.label, serveScript: i.serveScript, thpOff: i.thpOff, configs: strataModel.listConfigs(i.dir).length }));
-            return res.end(JSON.stringify({ dir: strataModel.STRATA_DIR, serveScript: strataModel.SERVE_SCRIPT, configs: strataModel.listConfigs(), installs, kvTypes: strataModel.KV_TYPES, overrideKeys: strataModel.OVERRIDE_KEYS }));
+            // Project Maya (2026-11-21, lib/maya.js): its installs (dashboard.config.json `mayaInstalls`) after Strata's, with
+            // `kind: 'maya'`; each of its configs carries `kind`, `model`, `ablation`, `ram` (what must be free to launch it),
+            // `problems` (a launcher that cannot run) and `overrideKeys` (the only fields it takes: `mayaOverrideKeys`)
+            const mayaInstalls = mayaModel.installs().map((i) => ({ kind: 'maya', dir: i.dir, version: i.version, label: i.label, serveScript: i.serveScript, thpOff: i.thpOff,
+                launcherProblem: i.launcherProblem || null, ramMarginGib: i.ramMarginGib, configs: mayaModel.listConfigs(i.dir).length }));
+            return res.end(JSON.stringify({ dir: strataModel.STRATA_DIR, serveScript: strataModel.SERVE_SCRIPT, configs: [...strataModel.listConfigs(), ...mayaModel.listConfigs()],
+                installs: [...installs, ...mayaInstalls], kvTypes: strataModel.KV_TYPES, overrideKeys: strataModel.OVERRIDE_KEYS, mayaOverrideKeys: mayaModel.OVERRIDE_KEYS }));
         }
 
         else if (req.url === '/api/strata/preview' && req.method === 'POST') {
             let body;
             try { body = JSON.parse(await parseBody(req)); } catch (e) { res.writeHead(400); return res.end(JSON.stringify({ error: 'Invalid JSON' })); }
+            // `images: true` = the launcher's Images switch (lib/images.js); `images` in the answer says whether this config
+            // can read pictures here, with what, and why not (2026-11-13). Both additive.
+            let images = null, projection = null;
+            try { images = launchImages({ engine: 'strata', strataBase: body && body.base }); } catch { images = null; }
+            // `projection` (2026-11-21): whether this config can take the projection here; it is asked for with the
+            // override `projection: true` (saved with a profile, unlike images). Additive.
+            projection = launchProjection({ engine: 'strata', strataBase: body && body.base, projection: body && body.overrides && body.overrides.projection });
+            // `maya` (2026-11-21): for a Maya base, what the launch gate will judge -- the free memory it needs and what is free
+            // now (lib/maya.js ramNeed; null when the config pins no fixed tier) -- and a launcher that cannot run. Additive.
+            let maya = null;
             try {
-                const r = strataModel.resolveLaunch(body && body.base, (body && body.overrides) || {});
+                const ml = body && body.base ? mayaLaunchOf([body.base]) : null;
+                if (ml) {
+                    const need = mayaModel.ramNeed(ml.cfg, ml.install), free = memAvailableMib();
+                    maya = { kind: 'maya', model: mayaModel.modelOf(ml.cfg), launcherProblem: ml.install.launcherProblem || null,
+                        ram: need ? { ...need, availableMib: free, enough: free == null ? null : free >= need.needMib } : null };
+                }
+            } catch { maya = null; }
+            try {
+                const r = strataModel.resolveLaunch(body && body.base, (body && body.overrides) || {}, { images: !!body && body.images === true });
                 res.writeHead(200, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ command: r.command, configPath: r.path, base: body.base, changed: r.path !== body.base, maxContext: r.maxContext }));
+                return res.end(JSON.stringify(Object.assign({ command: r.command, configPath: r.path, base: body.base, changed: r.path !== body.base, maxContext: r.maxContext, images, projection }, maya ? { maya } : {})));
             } catch (err) {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ command: '', error: err.message }));
+                return res.end(JSON.stringify(Object.assign({ command: '', error: err.message, images, projection }, maya ? { maya } : {})));
             }
         }
 
@@ -4782,6 +4986,19 @@ const server = http.createServer(async (req, res) => {
             } catch (err) {
                 return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: err.message }));
             }
+            // A control vector where it would do nothing (2026-11-21, lib/projection.js rawLaunchProblem): a build without
+            // --control-vector-mode given that option, or given --control-vector on a Flash-Next model (stock Avalon ignores it
+            // without a word, so the run would be stock). Whatever wrote the command -- the form, a profile, a hand edit.
+            if (config.engine !== 'strata') {
+                const cvecProblem = projectionModel.rawLaunchProblem(command, args);
+                if (cvecProblem) return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: `Control vector: ${cvecProblem}` }));
+            }
+            // A Maya launch whose launcher cannot run (2026-11-21, lib/maya.js launcherProblem: missing, or not executable):
+            // refused with the reason instead of a spawn that dies with EACCES. Whatever wrote the command.
+            if (config.engine === 'strata' && mayaLaunchOf(args)) {
+                const lp = mayaModel.launcherProblem(command);
+                if (lp) return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: `Maya launcher: ${lp}` }));
+            }
 
             // This machine cannot run it (2026-10-13): a card it does not have, a device id its build does not list,
             // less memory than the profile says it needs (lib/topology.js launchGate). Until now only the clients
@@ -4795,10 +5012,11 @@ const server = http.createServer(async (req, res) => {
                     try { gateBinary = config.engine === 'strata' ? null : launchBinaryOf(config, formatCommand(command, args)); } catch { gateBinary = null; }
                     // an engine with its own launcher names no device id: what it needs is the request's `needs`
                     // (a client sends the loaded profile's) and the card count its own `gpu` list asks for
-                    const gateNeeds = config.engine === 'strata' ? withStrataNeeds({ engine: 'strata', needs: body.needs }, args).needs : body.needs;
+                    // + a Maya config's fixed RAM tier: the free memory it must find now (withMayaNeeds, 2026-11-21)
+                    const gateNeeds = config.engine === 'strata' ? withMayaNeeds(withStrataNeeds({ engine: 'strata', needs: body.needs }, args).needs, args) : body.needs;
                     gate = topologyModel.launchGate(
                         config.rawCommand && config.rawCommand.trim() ? { rawCommand: config.rawCommand, needs: gateNeeds } : { devices: devicesModel.configDevices(body), argString: body.argString, needs: gateNeeds },
-                        currentTopology(gateBinary), { reference: currentTopology() });
+                        currentTopology(gateBinary), { reference: currentTopology(), memAvailableMib: memAvailableMib() });
                 } catch { gate = null; }   // the gate never turns a launch into a 500
                 if (gate) {
                     return res.writeHead(409, { 'Content-Type': 'application/json' }).end(JSON.stringify({
@@ -5104,8 +5322,8 @@ process.on('unhandledRejection', (reason) => {
 
     // the public site follows this stamp: it restarts itself onto the lib/ code this process loaded (lib/codestamp.js)
     try { const rec = require('./lib/codestamp').writeStamp(); console.log(`[codestamp] lib ${rec.stamp}`); } catch (e) { console.error('[codestamp] could not write the stamp:', e.message); }
-    server.listen(PORT, () => {
-        console.log(`\n🚀 LL-Dash running at: http://localhost:${PORT}`);
+    server.listen(PORT, LISTEN.host, () => {
+        console.log(`\n🚀 LL-Dash running at: http://localhost:${PORT}` + (LISTEN.host ? ` (listening on ${LISTEN.host} only)` : ''));
         autoStartTunnel();
         // Pre-parse benchmarks.csv for the History chart (2026-10-01, Kyle): the one full parse is
         // ~220 ms of sync splitCsvLine on the 20 MB file; done here, off any request, the first

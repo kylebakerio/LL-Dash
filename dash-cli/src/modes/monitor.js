@@ -5,7 +5,7 @@ import { h } from '../h.js';
 import { Sparkline, Bar } from '../components/sparkline.js';
 import { KeymapBar } from '../components/statusbar.js';
 import { useAppStore } from '../state.js';
-import { fmt, toGB, pad, throttleBadges, portFromCommand, gpuOnline, monitorPanels, panelLayout, lanesLine, shortGpuName, thermalLine, clipLabel } from '../format.js';
+import { fmt, toGB, pad, throttleBadges, portFromCommand, gpuOnline, monitorPanels, panelLayout, lanesLine, tokensView, shortGpuName, thermalLine, clipLabel } from '../format.js';
 
 // One color per GPU panel, in panel order (the first two match the old
 // master/worker blue/magenta).
@@ -261,6 +261,9 @@ export function Monitor({ appStore, client, serverUrl, modeGateRef, onLaunchMode
   }
 
   // ---- TOKENS / CONTEXT panel ----
+  // pre / gen: the busy queue lanes' sum while any is busy (the web sidebar's
+  // numbers, the sum of the status line's lanes), else this server's lines.
+  const tv = tokensView(s);
   const tokensInner = half1 - 2;
   const t1 = fitBar(tokensInner, 1 + 4 + 1 + 7);
   const t2 = fitBar(tokensInner, 1 + 4 + 1 + 7);
@@ -268,12 +271,12 @@ export function Monitor({ appStore, client, serverUrl, modeGateRef, onLaunchMode
   const t3 = fitBar(tokensInner, 1 + 4 + 1 + Math.max(ctxUsedTxt.length, 4) + 1);
   const tokensBox = h(Section, { title: 'TOKENS / CONTEXT', color: 'cyan', width: half1 },
     h(Text, null,
-      ` ${pad('pre', 4)} ${fmt(s.live.promptTps, '', 1).padStart(7)} `,
+      ` ${pad('pre', 4)} ${fmt(tv.pre, '', 1).padStart(7)} `,
       h(Sparkline, { data: s.buffers.promptTps, width: t1.sparkW || t1.barW, color: 'cyan' }),
     ),
     h(Text, null,
-      ` ${pad('gen', 4)} ${fmt(s.live.genTps, '', 1).padStart(7)}`,
-      s.live.genInst ? h(Text, { dimColor: true }, `(${fmt(s.live.genInst, '', 0)})`) : null,
+      ` ${pad('gen', 4)} ${fmt(tv.gen, '', 1).padStart(7)}`,
+      tv.genInst ? h(Text, { dimColor: true }, `(${fmt(tv.genInst, '', 0)})`) : null,
       ' ',
       h(Sparkline, { data: s.buffers.genTps, width: t2.sparkW || t2.barW, color: 'cyan' }),
     ),

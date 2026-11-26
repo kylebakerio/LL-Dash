@@ -34,12 +34,32 @@ test('prefill rate comes from the last two CHANGES of the ubatch-stepped counter
     assert.equal(out[1].prefill, null); // nothing has moved
     assert.equal(out[2].prefill.instTps, 1024);
     assert.equal(out[2].prefill.nTokens, 2048);
-    assert.equal(out[2].prefill.progress, 2048 / (18334 - 14238));
-    assert.equal(out[2].prefill.total, 18334 - 14238, 'what this request has to read: the prompt less the cached part (2026-10-22)');
+    // one counter step with n_prompt_tokens still: not yet proof that it is the prompt length (2026-10-29)
+    assert.equal(out[2].prefill.total, null);
+    assert.equal(out[2].prefill.progress, null);
     assert.equal(out[3].prefill.instTps, 1024);
     assert.ok(Math.abs(out[4].prefill.instTps - 2048 / 2.024) < 1e-9);
     assert.equal(out[4].prefill.cumTps, 4096 / 4.024);
+    // a second step with n_prompt_tokens unchanged: an older build's fixed prompt length, so a real total
+    assert.equal(out[4].prefill.total, 18334 - 14238, 'what this request has to read: the prompt less the cached part (2026-10-22)');
     assert.equal(out[4].prefill.progress, 1);
+});
+
+// 2026-10-29 (Kyle, laptop lane: "it yoyos to 100% and then down ... the % complete number just showing up as a ratio of
+// how many tokens have been read out of how many are on the next chunk"). Current builds report n_prompt_tokens as the
+// tokens held so far, one ubatch ahead of the processed counter -- these are the laptop's real /slots samples.
+test('a positional n_prompt_tokens (current builds) gives no total and no fraction, and the lane remembers it', () => {
+    const P = (n, p) => ({ id_task: 71227, n_prompt_tokens: n, n_prompt_tokens_processed: p, n_prompt_tokens_cache: 83744 });
+    const out = run([[0, P(84486, 0)], [500, P(84486, 742)], [1000, P(84998, 742)], [2000, P(84998, 1254)], [2500, P(85002, 1254)]]);
+    for (const o of out) if (o.prefill) { assert.equal(o.prefill.total, null); assert.equal(o.prefill.progress, null); }
+    assert.equal(out[3].prefill.nTokens, 1254, 'what it has read is still reported');
+    assert.equal(out[4].state.sem, 'positional');
+    // the next request on that lane: no fraction from its first step on, even before it shows the change itself
+    let st = out[4].state;
+    const n1 = stepSlots(st, [slot({ id_task: 71300, n_prompt_tokens: 86000, n_prompt_tokens_processed: 0, n_prompt_tokens_cache: 85500 })], 3000); st = n1.state;
+    const n2 = stepSlots(st, [slot({ id_task: 71300, n_prompt_tokens: 86000, n_prompt_tokens_processed: 500, n_prompt_tokens_cache: 85500 })], 4000);
+    assert.equal(n2.prefill.total, null);
+    assert.equal(n2.prefill.progress, null);
 });
 
 test('gen rate is the per-tick n_decoded delta; the average anchors at the first decoding sample', () => {
@@ -105,4 +125,80 @@ test('pickSlot follows the busy slot, preferring the one already tracked', () =>
     assert.equal(pickSlot(slots, 2).id, 2);
     assert.equal(pickSlot([{ id: 0, is_processing: false }, { id: 1, is_processing: false }], 1).id, 1);
     assert.equal(pickSlot([], null), null);
+});
+
+// ---------------------------------------------------------------- the lines a poll step broadcasts (2026-11-24)
+// An "[external-slots]" TypeError (toFixed of null), ~32,600 times in dashboard-error.log since the
+// 10-29 change above made a positional server's prefill fraction null: server4.js pollExternalSlots formatted it anyway,
+// threw on every prefill step of every unmanaged server, and so also dropped that step's CTX_LIVE line.
+const fs = require('fs');
+const path = require('path');
+const POSITIONAL = (n, p) => ({ id_task: 71227, n_prompt_tokens: n, n_prompt_tokens_processed: p, n_prompt_tokens_cache: 83744 });
+const POSITIONAL_STEPS = [[0, POSITIONAL(84486, 0)], [500, POSITIONAL(84486, 742)], [1000, POSITIONAL(84998, 742)], [2000, POSITIONAL(84998, 1254)], [2500, POSITIONAL(85002, 1254)]];
+
+test('progressLines: a prefill with no known fraction sends no PREFILL_PROGRESS line but still its CTX_LIVE; a known one is unchanged', () => {
+    const slots = require('../lib/slots');
+    assert.equal(typeof slots.progressLines, 'function');
+    const out = run(POSITIONAL_STEPS);
+    const withPrefill = out.filter((o) => o.prefill);
+    assert.ok(withPrefill.length >= 2 && withPrefill.every((o) => o.prefill.progress === null));
+    for (const o of withPrefill) {
+        const lines = slots.progressLines(o, { busy: true, wasBusy: true });
+        assert.deepEqual(lines.map((l) => l.split(':')[0]), ['CTX_LIVE'], lines.join(' | '));
+        assert.match(lines[0], /^CTX_LIVE:\d+:65536:1$/);
+    }
+    // a server that reports the prompt length: the line as it always was
+    const fixed = run([[0, { n_prompt_tokens_processed: 0 }], [1000, { n_prompt_tokens_processed: 2048 }], [2000, { n_prompt_tokens_processed: 4096 }]]);
+    assert.equal(fixed[2].prefill.progress, 1);
+    assert.deepEqual(slots.progressLines(fixed[2], { busy: true, wasBusy: true }), ['PREFILL_PROGRESS:1.00:2048.00:4096:2048.00', `CTX_LIVE:${fixed[2].ctx.used}:65536:1`]);
+    // generation, and the context line's edges (idle: only on adoption or right after busy)
+    const gen = run([[0, { n_prompt_tokens_processed: 4096, ...dec(10) }], [1000, { n_prompt_tokens_processed: 4096, ...dec(40) }]]);
+    assert.deepEqual(slots.progressLines(gen[1], { busy: true, wasBusy: true }).map((l) => l.split(':')[0]), ['GEN_PROGRESS', 'CTX_LIVE']);
+    assert.match(slots.progressLines(gen[1], { busy: true })[0], /^GEN_PROGRESS:30\.00:30\.00:40$/);
+    const idle = run([[0, { is_processing: false }]])[0];
+    assert.deepEqual(slots.progressLines(idle, {}), []);
+    assert.equal(slots.progressLines(idle, { adopted: true }).length, 1);
+    assert.equal(slots.progressLines(idle, { wasBusy: true })[0].endsWith(':0'), true);
+    assert.deepEqual(slots.progressLines(null), []);
+});
+
+// server4.js's own poll, cut out of the file and run on the laptop's real positional samples
+function sliceFn(src, name) {
+    let start = src.indexOf(`\nasync function ${name}(`);
+    if (start < 0) start = src.indexOf(`\nfunction ${name}(`);
+    assert.ok(start >= 0, `the file has function ${name}`);
+    let i = src.indexOf('{', src.indexOf(')', start)), depth = 0;
+    for (; i < src.length; i++) { if (src[i] === '{') depth++; else if (src[i] === '}' && --depth === 0) break; }
+    return src.slice(start + 1, i + 1);
+}
+test('server4.js pollExternalSlots: a positional server\'s prefill never throws, and every busy step still broadcasts the context', async () => {
+    const server = fs.readFileSync(path.join(__dirname, '..', 'server4.js'), 'utf8');
+    const src = sliceFn(server, 'pollExternalSlots');
+    let now = 0, step = 0;
+    const sent = [];
+    const env = {
+        externalSource: null, externalSlotState: null,
+        EXTERNAL_SLOTS_PORT: 8080, EXTERNAL_SLOTS_POLL_MS: 1000, EXTERNAL_SLOTS_IDLE_POLL_MS: 5000,
+        externalSlotsEligible: () => true,
+        dropExternalSource: () => { env.externalSource = null; env.externalSlotState = null; return false; },
+        modelNameFromPath: () => 'some-model',
+        slotsModel: require('../lib/slots'),
+        liveChat: { connected: () => false, setWanted() {} },
+        taskTps: { addRates() {} }, runningTaskKey: () => null,
+        broadcastState: (line) => { sent.push(line === undefined ? null : line); },
+        AbortSignal: { timeout: () => undefined },
+        Date: { now: () => now },
+        fetch: async (url) => (String(url).endsWith('/props')
+            ? { ok: true, json: async () => ({ model_path: '/m/some-model.gguf' }) }
+            : { ok: true, json: async () => [slot(POSITIONAL_STEPS[step][1])] }),
+    };
+    const poll = new Function('env', `with (env) { ${src}\n return pollExternalSlots; }`)(env);
+    for (step = 0; step < POSITIONAL_STEPS.length; step++) {
+        now = POSITIONAL_STEPS[step][0];
+        const before = sent.length;
+        assert.equal(await poll(), 1000, `step ${step}`);   // the live code threw here (toFixed of the null fraction)
+        assert.ok(sent.slice(before).some((l) => /^CTX_LIVE:\d+:65536:1$/.test(l || '')), `step ${step} sent its context line: ${sent.slice(before).join(' | ')}`);
+    }
+    assert.ok(!sent.some((l) => /^PREFILL_PROGRESS:(?:null|NaN)?:/.test(l || '')), 'no prefill line without a fraction');
+    assert.ok(env.externalSource.prefillTps > 0, 'the rate still reaches the pages in the state frame');
 });

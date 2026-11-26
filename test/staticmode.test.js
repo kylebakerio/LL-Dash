@@ -192,3 +192,19 @@ test('lab requests carry no credentials and no custom headers (a "simple" reques
     assert.ok(seen.length >= 2);
     for (const i of seen) { assert.equal(i.credentials, 'omit'); assert.equal(i.mode, 'cors'); assert.equal(i.headers, undefined); assert.equal(i.method, undefined); }
 });
+
+test('the home summary (2026-11-19): /api/home from the snapshot\'s data/home.json, never the lab; a build without one answers 404', async () => {
+    assert.deepEqual(M.classify('/api/home'), { kind: 'home', source: 'snapshot' });
+    for (const probe of ['pending', 'up', 'down']) assert.equal(M.plan(M.classify('/api/home'), { probe }), 'snapshot');
+    const withHome = { ...SNAP, home: '/data/home.json' };
+    for (const lab of [null, { stamp: 5000 }]) {
+        const w = world({ lab, snapshot: withHome });
+        const realFetch = w.fetch;
+        w.fetch = (url, init) => (url === '/data/home.json' ? Promise.resolve(body({ strongest: ['s'] })) : realFetch(url, init));
+        w.mode = M.create({ fetch: w.fetch, liveOrigin: LAB + '/', pageOrigin: 'https://ai.example', now: () => w.clock });
+        assert.deepEqual((await w.get('/api/home')).json, { strongest: ['s'] });
+        assert.ok(!w.calls.some((u) => u.startsWith(LAB) && u.endsWith('/api/home')), 'never asked of the lab');
+    }
+    const old = world({ lab: null });   // a snapshot from before the home summary
+    assert.equal((await old.get('/api/home')).status, 404);
+});

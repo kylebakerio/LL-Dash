@@ -64,6 +64,30 @@
                 0% { opacity: 1; }
                 100% { opacity: 0; }
             }
+            /* Boot overlay (2026-11-01, Kyle: "make that loading animation more
+               interesting... something more expansive"): slow-drifting nebula,
+               an orbiting halo and particles. Pure CSS; nothing else animates
+               while the overlay is up. */
+            @keyframes boot-drift-a {
+                0%   { transform: translate(-6%, -4%) scale(1); }
+                50%  { transform: translate(8%, 6%) scale(1.15); }
+                100% { transform: translate(-6%, -4%) scale(1); }
+            }
+            @keyframes boot-drift-b {
+                0%   { transform: translate(5%, 8%) scale(1.1); }
+                50%  { transform: translate(-7%, -6%) scale(0.95); }
+                100% { transform: translate(5%, 8%) scale(1.1); }
+            }
+            @keyframes boot-orbit { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+            @keyframes boot-orbit-rev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+            @keyframes boot-halo {
+                0%, 100% { opacity: 0.35; transform: scale(1); }
+                50%      { opacity: 0.65; transform: scale(1.12); }
+            }
+            @keyframes boot-breathe {
+                0%, 100% { transform: scale(0.75); opacity: 0.5; }
+                50%      { transform: scale(1.15); opacity: 1; }
+            }
             .boot-fade-out {
                 animation: fade-out-end 0.6s ease-out forwards;
             }
@@ -135,12 +159,13 @@
             <!-- Engine: which binary serves the model. llama-server (the default, every field
                  below) or Strata (Qwen3.8-Flash-Next IQ3_XXS / coder IQ1_M -- config-file driven,
                  launched via queue-serve.sh; see lib/strata.js). Switching hides the fields the
-                 other engine doesn't use (script.js setEngine). -->
+                 other engine doesn't use (script.js setEngine). Project Maya's configs (2026-11-21, lib/maya.js:
+                 GLM-5.3-Flash Maya-M) have the same launch contract and are listed under the second option. -->
             <div class="flex gap-1.5 items-center">
                 <label class="field-label !mb-0" style="width:auto;flex:none">Engine</label>
                 <select id="engine-select" class="field flex-1 min-w-0">
                     <option value="llama-server">llama-server (GGUF)</option>
-                    <option value="strata">Strata · Qwen3.8-Flash-Next</option>
+                    <option value="strata">Strata · Maya (config-file engines)</option>
                 </select>
             </div>
             <!-- Loads a saved profile (model, launch mode, devices, every field, the raw command)
@@ -155,6 +180,20 @@
             <!-- The loaded profile's fit on THIS machine (script.js renderProfileFitNote, from /api/profiles
                  `availability`): where it runs, and what was re-pointed or is missing. -->
             <div id="profile-fit-note" class="hidden text-[10px]"></div>
+            <!-- The published opencode-compaction-anchor plugin switch (2026-11-01, Kyle: "update the launcher
+                 to use the opencode plugin we've tested optionally, configured as the default: the
+                 prompt-inject-at-compaction and the push to update the checklist at compaction features").
+                 Toggling writes/removes ONE plugin entry in ~/.config/opencode/opencode.json (a .bak is kept
+                 before the first write); the entry carries the plugin's own defaults, which are exactly those
+                 two parts. Benchmark rows are unaffected: their sandboxes strip this entry (codebench
+                 isolate._opencode_config), so a row only ever gets a plugin from CODEBENCH_OC_PLUGINS. -->
+            <div id="anchor-row" class="hidden items-center gap-2">
+                <label class="inline-flex items-center gap-1.5 cursor-pointer text-[11px] text-gray-300" title="Adds the published opencode-compaction-anchor plugin (github.com/kylebakerio/opencode-compaction-anchor) to ~/.config/opencode/opencode.json for every interactive opencode session: after each compaction the original request is re-inserted and the summary starts with a task checklist, with a nudge to sync the todo list to it. Desktop only: benchmark rows are unaffected.">
+                    <input type="checkbox" id="opencode-anchor-toggle" class="accent-indigo-500 w-3.5 h-3.5">
+                    opencode compaction anchor
+                </label>
+                <span id="anchor-note" class="text-[10px] text-gray-500">keeps the request and a task checklist through compaction</span>
+            </div>
             <div class="flex gap-1.5" id="llama-model-row">
                 <select id="model-select" class="field flex-1 min-w-0 !text-[13px] !py-2 font-medium">
                     <option>Loading models...</option>
@@ -202,6 +241,65 @@
                     </div>
                 </div>
             </div>
+            <!-- IMAGES (2026-11-13, Kyle: "the dash launcher should allow enabling image features"). This switch works per
+                 launch: it is off at every page load, profile load and engine switch, and it is never saved in a profile or a
+                 queue preset. It is shown only where the engine reads pictures. Each launch-command preview says whether THIS
+                 launch can (lib/images.js); when it cannot, the switch is greyed out and the line under it names what is
+                 missing (the projector, or Strata's picture reader).
+                   llama-server  --mmproj <the projector under Template & vision>, plus --no-mmproj-offload while
+                                 "projector in system RAM" is ticked (the default);
+                   Strata        --vision plus the config's CPU picture reader, in a copy of the base config
+                                 (<base>.<version>.images.dash.json).
+                 The id stays mmproj-toggle: the llama launch writes mmprojEnabled from it, as the old Template & vision box did.
+                 "In system RAM" (2026-11-13, Kyle: "grey out the 'projector on the card' image option when it doesn't fit, with a
+                 tooltip on hover explaining why"): shown while the switch is on. Unticking it puts the projector on the card, so
+                 it can be unticked only when the preview's VRAM estimate says the card has room with a margin (lib/projfit.js);
+                 otherwise it stays ticked and greyed out, and its tooltip says why. For Strata it is always ticked and greyed
+                 out: its GPU picture reader is untested on RDNA3 (ui/shared/launchimages.js rowState). It starts disabled until
+                 a preview answers. -->
+            <div id="images-row" class="hidden space-y-1">
+                <div class="flex items-center gap-2">
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] font-medium text-gray-200" title="Load the model with its image projector for this launch only: pictures can then be attached in chat. Off by default; not saved in a profile; the benchmark queue never gets it.">
+                        <input type="checkbox" id="mmproj-toggle" class="accent-indigo-500 w-3.5 h-3.5" disabled>
+                        Images
+                    </label>
+                    <span id="images-status" class="text-[10px] text-gray-500"></span>
+                    <span id="images-cost" class="text-indigo-400 cursor-help help-tip text-[11px]" title="">?</span>
+                </div>
+                <div id="images-detail" class="text-[10px] text-gray-500 leading-snug break-words"></div>
+                <div id="images-costline" class="text-[10px] text-gray-500 leading-snug"></div>
+                <label id="images-ram-row" class="hidden check-row !text-[11px] !font-normal !text-gray-400">
+                    <input type="checkbox" id="mmproj-offload-toggle" checked disabled class="accent-indigo-500 rounded">
+                    <span id="images-ram-label">projector in system RAM</span> <span id="images-ram-help" class="text-indigo-400 cursor-help help-tip" title="--no-mmproj-offload: the projector stays in system RAM and runs on the CPU, so the card keeps its VRAM for the model and its KV cache. The vision encoder only runs while a picture is being read, so this costs time on that step, not on text generation. Unticked: the projector goes onto the card (llama.cpp's own default; it takes its file size of VRAM plus its working buffer). The box can be unticked only when the launcher's VRAM estimate says the card has room for that with a margin; otherwise it is greyed out, and hovering it says why. Per launch, like the switch. Only builds that know the flag get it.">?</span>
+                </label>
+            </div>
+            <!-- PROJECTION (2026-11-21, Kyle: "Make sure our launcher allows selecting this projection mode for Avalon, strata,
+                 etc."). The refusal-direction control vector for Qwen3.8-Flash-Next (Strata ships it as the "experimental speed
+                 projection"; it is not a speed feature). Off by default. A SETTING, unlike Images: saved with a profile and
+                 restored on load, so a `bench · ` profile's queue preset carries it. Every preview answer says whether THIS
+                 launch can take it (lib/projection.js); where it cannot, the switch is greyed out with the reason (a build
+                 without --control-vector-mode, an old Strata engine, a model the vector was not made for). Where it is on
+                 and cannot be, it stays clickable to turn it off and the launch is refused with the reason.
+                   llama-server  --control-vector-scaled <vector>:<scale> --control-vector-layer-range <first> <last>
+                                 --control-vector-mode project (a build with the projection patch only)
+                   Strata        the same vector as --cvec-mode project --cvec-dir per-layer, in a copy of the base config
+                                 (<base>-esp.<version>.dash.json)
+                   Maya          (2026-11-21, lib/maya.js) Maya's own refusal ablation: the config's direction file, its
+                                 ablation DEFAULT on ("ablate": {"default": true}) in a copy (<base>-ablate.<version>.<n>.dash.json)
+                 The vector and its settings: dashboard.config.json `projection`. A run with it is its own row
+                 ("projection on"). Script: ui/shared/launchprojection.js rowState, script.js renderProjectionRow. -->
+            <div id="projection-row" class="hidden space-y-1">
+                <div class="flex items-center gap-2">
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] font-medium text-gray-200" title="Serve the model with the refusal-direction projection (Strata's experimental speed projection vector): after each of the configured layers the model's hidden state loses one direction. The model then declines far fewer requests; this removes a safety behaviour. For a Maya config it is Maya's own refusal ablation (the config's direction file), on by default for every request. Off by default; saved with a profile. A run with it is its own benchmark row (projection on / refusal ablation on).">
+                        <input type="checkbox" id="projection-toggle" class="accent-indigo-500 w-3.5 h-3.5" disabled>
+                        Projection
+                    </label>
+                    <span id="projection-status" class="text-[10px] text-gray-500"></span>
+                    <span id="projection-help" class="text-indigo-400 cursor-help help-tip text-[11px]" title="">?</span>
+                </div>
+                <div id="projection-detail" class="text-[10px] text-gray-500 leading-snug break-words"></div>
+                <div id="projection-rowline" class="text-[10px] text-gray-500 leading-snug"></div>
+            </div>
         </section>
 
         <!-- The remaining launch fields, grouped. Each group remembers open/closed (index.html
@@ -214,22 +312,25 @@
              Blank / "base" keeps the file's value, shown as the placeholder. The Launch command box shows
              the queue-serve.sh line that will run: always the base config's OWN install's launcher. -->
         <details class="side-group hidden" data-key="strata" id="group-strata">
-            <summary>Strata config <span class="side-hint" data-hint="strata"></span></summary>
+            <summary>Strata / Maya config <span class="side-hint" data-hint="strata"></span></summary>
             <div class="side-body">
                 <div>
-                    <label class="field-label">Base config <span class="text-indigo-400 cursor-help help-tip" title="A strata-*.json file of one of the Strata installs (dashboard.config.json strataInstalls; the first one listed is the current install). Everything not overridden below (pack, weights, expert profile, mtp, env, port) comes from it, and it launches through its own install's queue-serve.sh.">?</span></label>
+                    <label class="field-label">Base config <span class="text-indigo-400 cursor-help help-tip" title="A strata-*.json file of one of the Strata installs (dashboard.config.json strataInstalls; the first one listed is the current install), or a maya-*.json of a Project Maya install (mayaInstalls). Everything not overridden below (pack, weights, expert profile, mtp, env, port) comes from it, and it launches through its own install's queue-serve.sh. A Maya config takes only Max context, the sampling fields and the Projection switch (its refusal-ablation default); the Strata-only fields are hidden for it.">?</span></label>
                     <select id="strata-base" class="field font-mono !text-[11px]">
                         <option value="">loading…</option>
                     </select>
                     <!-- which install the picked config belongs to, and whether its launcher turns THP off (script.js showStrataBase) -->
                     <div id="strata-install-info" class="mt-1 text-[11px] text-gray-500 leading-snug"></div>
+                    <!-- a Maya config (2026-11-21): its model, the free memory its fixed RAM tier needs to launch and what is
+                         free now, and a launcher that cannot run (script.js renderMayaInfo, from /api/strata/preview `maya`) -->
+                    <div id="maya-info" class="hidden mt-1 text-[11px] leading-snug"></div>
                 </div>
                 <div class="grid grid-cols-2 gap-3">
                     <div>
                         <label class="field-label">Max context <span class="text-indigo-400 cursor-help help-tip" title="--max-context N -- token window. Blank = the base config's value.">?</span></label>
                         <input type="number" id="strata-max-context" placeholder="base" min="1" step="1" class="field font-mono">
                     </div>
-                    <div>
+                    <div class="strata-only">
                         <label class="field-label">KV type <span class="text-indigo-400 cursor-help help-tip" title="--kv TYPE -- KV cache type: int8, fp16, q4_0, or k8v4 (INT8 K + rotated Q4_0 V). Blank = the base config's value.">?</span></label>
                         <select id="strata-kv" class="field">
                             <option value="">base</option>
@@ -239,19 +340,19 @@
                             <option value="k8v4">k8v4</option>
                         </select>
                     </div>
-                    <div>
+                    <div class="strata-only">
                         <label class="field-label">KV resident <span class="text-indigo-400 cursor-help help-tip" title="--kv-resident N -- KV tokens pinned in VRAM. Blank = the base config's value.">?</span></label>
                         <input type="number" id="strata-kv-resident" placeholder="base" min="0" step="1" class="field font-mono">
                     </div>
-                    <div>
+                    <div class="strata-only">
                         <label class="field-label">Spec n <span class="text-indigo-400 cursor-help help-tip" title="--spec N -- speculative (MTP) draft tokens per step. Blank = the base config's value.">?</span></label>
                         <input type="number" id="strata-spec" placeholder="base" min="0" step="1" class="field font-mono">
                     </div>
-                    <div>
+                    <div class="strata-only">
                         <label class="field-label">Spec min-p <span class="text-indigo-400 cursor-help help-tip" title="--spec-min-p N -- minimum draft-token probability for the spec decode to accept. Blank = the base config's value.">?</span></label>
                         <input type="number" id="strata-spec-min-p" placeholder="base" min="0" max="1" step="0.05" class="field font-mono">
                     </div>
-                    <div>
+                    <div class="strata-only">
                         <label class="field-label">RoPE scaling <span class="text-indigo-400 cursor-help help-tip" title="--rope-scaling MODE -- context-extension mode (yarn for >128k on non-yarn bases). 'base' leaves the file as-is.">?</span></label>
                         <select id="strata-rope-scaling" class="field">
                             <option value="">base</option>
@@ -260,11 +361,11 @@
                         </select>
                     </div>
                 </div>
-                <div>
+                <div class="strata-only">
                     <label class="field-label">RoPE scale <span class="text-indigo-400 cursor-help help-tip" title="--rope-scale N -- yarn scaling factor (e.g. 4 for a 1M window on a 256k base). Blank = the base config's value.">?</span></label>
                     <input type="number" id="strata-rope-scale" placeholder="base" min="0" step="0.5" class="field font-mono">
                 </div>
-                <div class="grid grid-cols-2 gap-3">
+                <div class="grid grid-cols-2 gap-3 strata-only">
                     <div>
                         <label class="field-label">Pipeline windows <span class="text-indigo-400 cursor-help help-tip" title="--pipeline-windows 0..2 -- on a layer split over two or more cards, 2 lets the first card start the next verify window while the last one finishes (the two-XTX benchmark config uses 2); 1 overlaps only short prompt reads; 0 = off. Strata 0.1.43.1 and newer.">?</span></label>
                         <select id="strata-pipeline-windows" class="field">
@@ -465,19 +566,12 @@
                     <label class="field-label">Chat template file <span class="text-indigo-400 cursor-help help-tip" title="--chat-template-file PATH -- set a custom jinja chat template file (default: template taken from the model's own metadata). Enable Jinja above unless this is one of llama.cpp's built-in template names.">?</span></label>
                     <input type="text" id="server-chat-template-file" placeholder="/path/to/template.jinja" class="field font-mono !text-[11px]">
                 </div>
+                <!-- The projector the Images switch (Model section, 2026-11-13) loads. The switch itself moved up there. -->
                 <div class="pt-3 border-t border-gray-800 space-y-3">
-                    <label class="check-row">
-                        <input type="checkbox" id="mmproj-toggle" class="accent-indigo-500 rounded">
-                        Multimodal (mmproj) <span class="text-indigo-400 cursor-help help-tip" title="--mmproj PATH -- enable vision/multimodal input by loading a CLIP projector alongside the model. The projector must match the model's vision architecture -- HF snapshot caching often puts it in a DIFFERENT snapshot folder than the model weights, since each revision only downloads the files it references. Path is saved per-profile.">?</span>
-                    </label>
                     <div>
-                        <label class="field-label">mmproj file</label>
+                        <label class="field-label">Image projector (mmproj file) <span class="text-indigo-400 cursor-help help-tip" title="--mmproj PATH -- the multimodal projector the Images switch (Model section) loads with the model. It must match the model's vision architecture. Filled in for the selected model: a profile's own path, else the mmproj*.gguf in the model's Hugging Face repo (any snapshot: each revision only downloads the files it references) or beside the model with the model's name in front. The path is saved with a profile; the switch is not (it is per launch, off by default).">?</span></label>
                         <input type="text" id="server-mmproj-path" placeholder="/path/to/mmproj-F16.gguf" class="field font-mono !text-[11px]">
                     </div>
-                    <label class="check-row !text-[11.5px] !font-normal !text-gray-400">
-                        <input type="checkbox" id="mmproj-offload-toggle" checked class="accent-indigo-500 rounded">
-                        Keep projector in system RAM <span class="text-indigo-400 cursor-help help-tip" title="--no-mmproj-offload -- where the CLIP projector lives. Checked (default): it stays in system RAM and runs on the CPU, freeing ~0.9 GB of VRAM for the F16 Qwen3.8 mmproj. The vision encoder only runs while an image is being embedded, so this costs time on that step, not on text generation. Unchecked: the projector goes into VRAM alongside the model (llama.cpp's own default). Only builds that know the flag get it; older builds ignore the option.">?</span>
-                    </label>
                 </div>
             </div>
         </details>
@@ -993,18 +1087,30 @@
              (absolute within <main>, below the tab bar) instead of living at
              the top of the chat scrollback where it disappears once messages
              exist. -->
-        <div id="boot-overlay" class="hidden flex-col items-center justify-center text-center absolute inset-x-0 bottom-0 top-[52px] z-30 bg-gray-950/85 backdrop-blur-sm">
-                <!-- Animated rings -->
-                <div class="relative w-40 h-40 mb-8">
+        <div id="boot-overlay" class="hidden flex-col items-center justify-center text-center absolute inset-x-0 bottom-0 top-[52px] z-30 bg-gray-950/85 backdrop-blur-sm overflow-hidden">
+                <!-- Drifting nebula (see boot-drift-* keyframes above) -->
+                <div class="absolute -top-1/4 -left-1/4 w-[70%] h-[70%] rounded-full pointer-events-none" style="background: radial-gradient(circle at 30% 30%, rgba(99,102,241,0.16), rgba(99,102,241,0) 60%); animation: boot-drift-a 24s ease-in-out infinite;"></div>
+                <div class="absolute -bottom-1/4 -right-1/4 w-[70%] h-[70%] rounded-full pointer-events-none" style="background: radial-gradient(circle at 60% 60%, rgba(34,211,238,0.13), rgba(34,211,238,0) 60%); animation: boot-drift-b 30s ease-in-out infinite;"></div>
+                <div class="absolute top-[8%] right-[12%] w-[45%] h-[45%] rounded-full pointer-events-none" style="background: radial-gradient(circle, rgba(168,85,247,0.10), rgba(168,85,247,0) 65%); animation: boot-drift-a 38s ease-in-out infinite reverse;"></div>
+                <!-- Animated rings: larger, with an orbiting halo and particles -->
+                <div class="relative w-56 h-56 mb-8">
+                    <!-- Soft breathing halo behind everything -->
+                    <div class="absolute -inset-10 rounded-full pointer-events-none" style="background: radial-gradient(circle, rgba(99,102,241,0.14), rgba(99,102,241,0) 70%); animation: boot-halo 6s ease-in-out infinite;"></div>
+                    <!-- Outer dotted ring, slow -->
+                    <div class="absolute inset-0 rounded-full border border-dashed border-indigo-500/30 animate-spin" style="animation-duration: 24s;"></div>
                     <!-- Outer spinning ring -->
-                    <div class="absolute inset-0 rounded-full border-4 border-transparent border-t-indigo-500 border-r-indigo-500/50 animate-spin" style="animation-duration: 1.5s;"></div>
+                    <div class="absolute inset-3 rounded-full border-4 border-transparent border-t-indigo-500 border-r-indigo-500/50 animate-spin" style="animation-duration: 1.5s;"></div>
                     <!-- Middle spinning ring (reverse) -->
-                    <div class="absolute inset-3 rounded-full border-4 border-transparent border-t-cyan-400 border-l-cyan-400/50 animate-spin" style="animation-direction: reverse; animation-duration: 2s;"></div>
+                    <div class="absolute inset-8 rounded-full border-4 border-transparent border-t-cyan-400 border-l-cyan-400/50 animate-spin" style="animation-direction: reverse; animation-duration: 2s;"></div>
                     <!-- Inner spinning ring -->
-                    <div class="absolute inset-6 rounded-full border-4 border-transparent border-t-purple-500 border-b-purple-500/50 animate-spin" style="animation-duration: 1s;"></div>
+                    <div class="absolute inset-12 rounded-full border-4 border-transparent border-t-purple-500 border-b-purple-500/50 animate-spin" style="animation-duration: 1s;"></div>
+                    <!-- Orbiting particles on two rings -->
+                    <div class="absolute inset-1 animate-spin" style="animation-duration: 7s;"><div class="absolute top-0 left-1/2 -translate-x-1/2 w-2 h-2 rounded-full bg-cyan-300/80"></div></div>
+                    <div class="absolute inset-1 animate-spin" style="animation-duration: 7s; animation-direction: reverse;"><div class="absolute bottom-0 left-1/2 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-indigo-300/70"></div></div>
+                    <div class="absolute inset-14 animate-spin" style="animation-duration: 4.5s; animation-direction: reverse;"><div class="absolute top-0 left-1/2 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-purple-300/80"></div></div>
                     <!-- Center pulse dot -->
                     <div class="absolute inset-0 flex items-center justify-center">
-                        <div class="w-4 h-4 rounded-full bg-indigo-500 animate-ping"></div>
+                        <div class="w-4 h-4 rounded-full bg-indigo-500" style="animation: boot-breathe 2.4s ease-in-out infinite;"></div>
                     </div>
                 </div>
                 <!-- Boot text -->
@@ -1015,12 +1121,15 @@
                 <div id="boot-timer-display" class="text-3xl font-mono font-bold text-gray-300 mb-2">
                     0.0s
                 </div>
-                <!-- Status subtitle -->
+                <!-- Status subtitle: script.js walks these phases from the server's own
+                     log lines (noteBootPhase) and resets them on every new launch --
+                     the old static text kept showing the previous launch's
+                     "Model Loaded!" while a new model was still loading (2026-11-01). -->
                 <div id="boot-status-text" class="text-sm text-gray-500 animate-pulse">
-                    Loading weights into VRAM...
+                    Starting the server...
                 </div>
-                <!-- Progress bar (decorative) -->
-                <div class="w-64 h-1 bg-gray-800 rounded-full mt-6 overflow-hidden">
+                <!-- Progress bar (estimated from this model's past load times) -->
+                <div class="w-80 h-1 bg-gray-800 rounded-full mt-6 overflow-hidden">
                     <div id="boot-progress-fill" class="h-full rounded-full bg-gradient-to-r from-indigo-500 via-purple-500 to-cyan-500 transition-all duration-300" style="width: 0%; animation: boot-bar-pulse 2s ease-in-out infinite;"></div>
                 </div>
         </div>
@@ -1357,6 +1466,8 @@
     <script src="./ui/shared/route.js"></script> <!-- routes + the page's one router (2026-10-06, Kyle); before script.js, which reads globalThis.Route / Nav -->
     <script src="./ui/topology/view.js"></script> <!-- this machine's hardware in words: card labels, profile fit, split modes (2026-10-12); before script.js, which reads globalThis.TopoView -->
     <script src="./ui/shared/poll.js"></script> <!-- every poll's rules: nothing while the page is hidden, never two at once (2026-10-22); before script.js, which reads globalThis.Poll -->
+    <script src="./ui/shared/launchimages.js"></script> <!-- the launcher's Images row: what it shows, how a profile is saved (2026-11-13); before script.js, which reads globalThis.LaunchImages -->
+    <script src="./ui/shared/launchprojection.js"></script> <!-- the launcher's Projection row (2026-11-21); before script.js, which reads globalThis.LaunchProjection -->
     <script src="./script.js"></script>
     <script src="./ui/shared/sidegroups.js"></script> <!-- launch-sidebar group state + header summaries -->
     <!-- the live chat's reducer (window.LiveChatModel), shared with lib/livechat.js; ui/benchmarks/live.js mounts the chat -->

@@ -71,6 +71,19 @@ test('answer-changing Strata parts keep their own row; unchecked parts too', () 
     assert.strictEqual(rv.key, 'local:qwen3.8-flash-next:iq4-xs~strata~rv:answered-question');
 });
 
+test('a Strata config named -nothink ("reasoning_effort": "none" in the config) is the thinking-off row, labelled as llama.cpp\'s', () => {
+    // 2026-11-06, Kyle: "have we ever tried flash next with reasoning off?". Strata has no launch flag for it; the config's
+    // "reasoning_effort": "none" (Strata #1641) sets the level of every request that names none. The name part splits the
+    // row under the same ~nothink key a llama.cpp `--reasoning off` launch gets, and reads "thinking off" as those rows do.
+    const cmd = serve('0.2.10', 'strata-iq3_xxs-262k-int8-2xtx-pw2-kcopy-rb16-nothink');
+    assert.deepStrictEqual(v(GSQ_IQ3, 'Strata 0.1.56', cmd), { keys: ['nothink'], bits: ['thinking off'] });
+    const r = row(GSQ_IQ3, 'Strata 0.1.56', cmd);
+    assert.strictEqual(r.key, 'local:qwen3.8-flash-next-gsq-rco:iq3-xxs~nothink');
+    assert.match(r.display, /\(thinking off\)$/);
+    // the thinking config of the same setup stays the stock row
+    assert.strictEqual(v(GSQ_IQ3, 'Strata 0.1.56', serve('0.2.10', 'strata-iq3_xxs-262k-int8-2xtx-pw2-kcopy-rb16')), null);
+});
+
 test('the engine part: only a Strata run of an Unsloth UD file; the Strata-only files and llama.cpp keep their keys', () => {
     // Strata's own files: the stock rows are untouched
     assert.strictEqual(v(GSQ_IQ3, 'Strata 0.1.44.1', serve('0.1.44.1', 'strata-iq3_xxs')), null);

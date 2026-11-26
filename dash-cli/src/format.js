@@ -336,19 +336,43 @@ export function monitorPanels(stats, isRpc = false, topology = null) {
 // of the telemetry answer), e.g. "queue: <lane> (<label>) gen 19 t/s · 6/22".
 // A lane on another machine has no GPU panel -- the server sends no readings
 // for its cards -- so this line is all Monitor knows about it. '' = no lanes.
+// A lane's numbers are its `shown` ones when the server sends them (2026-10-29,
+// lib/lanetps.js shownRates: what the web's cards print; the TOKENS rows are
+// their sum): a lane reading a prompt with no rate yet says "prefill", not 0.
 export function lanesLine(lanes) {
   const list = (Array.isArray(lanes) ? lanes : []).filter((l) => l && l.lane);
   if (list.length === 0) return '';
   const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
-  return `queue: ${list.map((l) => {
-    const gen = num(l.gen);
-    const pre = num(l.prefill);
+  // l.own (2026-11-02): the model the dashboard itself launched, listed with the queue lanes but not one of them
+  return `${list.some((l) => !l.own) ? 'queue' : 'server'}: ${list.map((l) => {
+    const sh = l.shown && typeof l.shown === 'object' ? l.shown : null;
+    const gen = num(sh ? sh.gen : l.gen);
+    const pre = num(sh ? sh.prefill : l.prefill);
     const rate = l.phase === 'prefill' && pre != null ? `prefill ${Math.round(pre)} t/s`
-      : gen != null ? `gen ${gen >= 100 ? Math.round(gen) : Math.round(gen * 10) / 10} t/s`
-        : (l.phase ? String(l.phase) : (l.connected === false ? 'not connected' : 'running'));
+      : l.phase === 'prefill' && sh ? 'prefill'
+        : gen != null ? `gen ${gen >= 100 ? Math.round(gen) : Math.round(gen * 10) / 10} t/s`
+          : (l.phase ? String(l.phase) : (l.connected === false ? 'not connected' : 'running'));
     const at = num(l.index) != null && num(l.total) ? ` · ${num(l.index)}/${num(l.total)}` : '';
-    return `${l.lane}${l.label ? ` (${l.label})` : ''} ${rate}${at}`;
+    return `${l.own ? 'LL-Dash' : l.lane}${l.label ? ` (${l.label})` : ''} ${rate}${at}`;
   }).join('   ')}`;
+}
+
+// The TOKENS rows' numbers (2026-10-29, Kyle: the web sidebar and Monitor
+// "should 'just match' automatically"). While a queue lane is busy they are the
+// server's `totals` -- the sum of the lanes the line above lists, the numbers
+// the web sidebar's cards print (lib/lanetps.js totalsOf) -- with no prompt-read
+// rate ('-') unless some lane is reading one. Otherwise, and with a server from
+// before 10-29 (no `totals`), the single-server lines (PREFILL_PROGRESS /
+// GEN_PROGRESS) in `live`, as before.
+// -> { pre, gen, genInst, lanes } (lanes: how many lanes the numbers sum; 0 = one server's lines)
+export function tokensView(s) {
+  const t = s && s.totals;
+  if (t && typeof t === 'object' && t.busy) {
+    return { pre: t.prefill != null && Number.isFinite(Number(t.prefill)) ? Number(t.prefill) : null,
+      gen: Number(t.gen) || 0, genInst: null, lanes: Number(t.servers) || 0 };
+  }
+  const live = (s && s.live) || {};
+  return { pre: live.promptTps ?? null, gen: live.genTps ?? null, genInst: live.genInst ?? null, lanes: 0 };
 }
 
 // GPU panel grid: two per row, three once each gets ~40 columns; more panels

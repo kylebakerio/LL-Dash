@@ -142,13 +142,16 @@ test('difficultyAdjusted: the numbers of the pre-2026-10-06 implementation, exac
     const L = await loadLb();
     const tk = (credit, attempts = 1) => ({ attempts, passes: credit * attempts, credit, excluded: false, solved: credit > 0, wall_s: 60, tokens_out: 1000 });
     const g = (key, w, tasks, extra = {}) => ({ key, m: { key: w, weightsKey: w }, c: { n_ctx: 131072, facets: { harness: { runner: 'opencode' }, ...extra } }, tasks });
-    const adj = L.difficultyAdjusted([
+    const fixture = () => [
         g('a', 'A', { t1: tk(1), t2: tk(1), t3: tk(0.5, 2), t4: tk(0) }),
         g('a2', 'A', { t1: tk(1), t2: tk(0), t5: tk(1) }, { kv: ['--cache-type-k q8_0'] }),
         g('b', 'B', { t1: tk(1), t2: tk(1), t3: tk(1) }),
         g('c', 'C', { t1: tk(0), t4: tk(0), t5: tk(0), t6: { attempts: 1, credit: null, excluded: true } }),
         g('d', 'D', {}),
-    ]);
+    ];
+    // Until 2026-10-29 (fitfix-1029): a KV-type prior of N(0, 0.7^2) and model rows at the baseline settings. With those
+    // two settings given back the fit is the old one to the last bit: every number below is the pre-10-29 value.
+    const adj = L.difficultyAdjusted(fixture(), { hier: { sdFamily: { kv: 0.7, ctx: 0.7 }, report: 'baseline' } });
     const rows = [...adj.entries()].map(([k, a]) => [k, a && [a.rate, a.lo, a.hi, a.coverage, a.theta, a.n]]);
     // ALL values changed on purpose on 2026-10-14 (Kyle: "install the recommended method"): the fit is now 2PL (a
     // per-task discrimination a_j, log a_j ~ N(0, 0.25^2), P(solve) = sigmoid(a_j * (theta - b_j)) everywhere), fitted
@@ -185,6 +188,24 @@ test('difficultyAdjusted: the numbers of the pre-2026-10-06 implementation, exac
     // B 0.8242819029146053 0.5855366403934963 0.9965138439089805, C 0.0854509194595714 0 0.2947208977081059
     assert.deepEqual([...adj.models.entries()].map(([k, a]) => [k, a.rate, a.lo, a.hi]), [
         ['A', 0.5404606052659346, 0.25825768246155706, 0.7978389331353966], ['B', 0.7310906763362596, 0.27645712700738884, 0.9542768365764176], ['C', 0.18358088180756396, 0.028540148637889437, 0.6059482145988623]]);
+    // THE DEFAULT since 2026-10-29 (fitfix-1029, Kyle: "we do need to fix that"): the KV facet's prior is N(0, 0.15^2), so
+    // a2's kv:q8_0 effect is smaller and the config rows move in the 4th digit; the task difficulties do not move at all
+    // (the first stage has no facets). A MODEL row is now the model AS RUN (its configs' abilities weighted by their scored
+    // problems), not alpha at the baseline: B and C, one config each, read exactly their config's strength.
+    const now = L.difficultyAdjusted(fixture());
+    assert.deepEqual([...now.entries()].map(([k, a]) => [k, a && [a.rate, a.lo, a.hi, a.coverage, a.theta, a.n]]), [
+        ['a', [0.5442286085253365, 0.2551212277104401, 0.8182277118489271, 0.8329985186815343, 0.31637314166813596, 4]],
+        ['a2', [0.5410859949184126, 0.24781938150885022, 0.8210809409214166, 0.48085138664635835, 0.30283853393516497, 3]],
+        ['b', [0.7430026707421251, 0.33476360450083703, 0.9715724572390413, 0.511419439312836, 1.2573169149390107, 3]],
+        ['c', [0.1723368298914518, 0.01779048408393345, 0.5543320269695079, 0.6078362169356218, -1.508748149762691, 3]],
+        ['d', null],
+    ]);
+    assert.deepEqual([...now.taskDifficulty.entries()], [...adj.taskDifficulty.entries()]);
+    assert.deepEqual([...now.models.entries()].map(([k, a]) => [k, a.rate, a.lo, a.hi]), [
+        ['A', 0.5428822155526443, 0.2602206177288784, 0.7994301312051658], ['B', 0.7430026707421251, 0.2891270494195518, 0.9570428687185719], ['C', 0.1723368298914518, 0.026407488587148493, 0.5883897433794499]]);
+    assert.equal(now.models.get('B').rate, now.get('b').rate);
+    assert.equal(now.models.get('C').rate, now.get('c').rate);
+    assert.deepEqual(now.models.get('A').settings, [['kv:q8_0', 3 / 7]], 'A ran 3 of its 7 scored problems at KV q8_0');
 });
 
 // The Results page's loading bar (2026-10-22): the body read as a stream, counted against X-Body-Length (the DECODED

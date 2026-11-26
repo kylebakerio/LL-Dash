@@ -48,10 +48,21 @@ function parseArgs(argv) {
     return a;
 }
 
-async function getText(url, timeoutMs = 60000) {
-    const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!r.ok) throw new Error(`${url} -> HTTP ${r.status}`);
-    return r.text();
+// A dropped connection is retried (2026-11-19): the source resets a pooled keep-alive socket now and then as the build
+// reuses it, and undici throws TypeError 'fetch failed' (cause ECONNRESET) -- 212 of 1158 cron publishes failed so. Only
+// that: an HTTP error is thrown at once, and a timeout (TimeoutError) is not retried either.
+async function getText(url, timeoutMs = 60000, tries = 3) {
+    for (let i = 1; ; i++) {
+        let r;
+        try {
+            r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+            if (r.ok) return await r.text();
+        } catch (e) {
+            if (e && e.name === 'TypeError' && i < tries) { await new Promise((ok) => setTimeout(ok, 250 * i)); continue; }
+            throw e;
+        }
+        throw new Error(`${url} -> HTTP ${r.status}`);
+    }
 }
 
 /** Run `fn` over `items`, `n` at a time. */
@@ -160,6 +171,10 @@ async function build(opts) {
         return text;
     });
     keys.forEach((key, i) => put(S.modelFile(key), details[i]));
+    // the home page's shortlist and cost panel (2026-11-19): optional -- a source without /api/home builds as before
+    let homeText = null;
+    try { homeText = await getText(`${opts.source}/api/home`); } catch (e) { log(`  (no home summary from the source: ${e.message})`); }
+    if (homeText) { scrubbed('home', JSON.parse(homeText)); put('data/home.json', homeText); }
     let live = null;
     for (let i = 0; i < 3 && !(live && !live.stale); i++) {     // the dashboard only writes live status while someone asks: ask, wait, ask again
         if (i) await new Promise((r) => setTimeout(r, 3500));
@@ -167,7 +182,7 @@ async function build(opts) {
     }
     scrubbed('live', live || {});
     const builtAt = Date.now();
-    const manifest = S.snapshotManifest({ builtAt, catalog, posts: index, live: live && !live.stale ? live : null, modelKeys: keys });
+    const manifest = S.snapshotManifest({ builtAt, catalog, posts: index, live: live && !live.stale ? live : null, modelKeys: keys, home: !!homeText });
     put('snapshot.json', JSON.stringify(manifest));
     manifest.contentHash = S.contentHash([...files]);
     files.set('snapshot.json', JSON.stringify(manifest));
@@ -235,7 +250,7 @@ async function build(opts) {
     return summary;
 }
 
-module.exports = { build, parseArgs, withLocalConfig };
+module.exports = { build, parseArgs, withLocalConfig, getText };
 
 if (require.main === module) {
     let opts;

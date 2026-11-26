@@ -4,7 +4,8 @@
 //   strength = S(theta) = sum over EVERY task of points_j * P(theta, j): a config's results enter only through theta
 //   range    = theta's exact 95% posterior through the same S, whose prior is what the REST of the data says about
 //              theta (its model's other configs + the population prior, its facets, eps's prior): never its own results
-//   model    = S(alpha), range alpha +- 1.96 / sqrt(info summed over the model's configs + 1/tau^2) through S
+//   model    = S(theta as run) (2026-10-29: its configs' abilities weighted by their scored problems; until then S(alpha),
+//              the model at the baseline settings), range +- 1.96 / sqrt(info summed over the model's configs + 1/tau^2) through S
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -38,7 +39,7 @@ test('strength is S(theta) on every task: points x fitted P(solve), no raw credi
         assert.ok(Math.abs(a.strength - S(adj, a.theta)) < 1e-9, `${g.key}: strength ${a.strength} = S(theta) ${S(adj, a.theta)}`);
         assert.equal(a.rate, a.strength / 100);
     }
-    for (const [k, m] of adj.models) assert.ok(Math.abs(m.strength - S(adj, m.theta)) < 1e-9, `model ${k}: S(alpha)`);
+    for (const [k, m] of adj.models) assert.ok(Math.abs(m.strength - S(adj, m.theta)) < 1e-9, `model ${k}: S(theta)`);
     // the perfect record (6 of 6 easy tasks) earns no free 100 on the tasks it ran: its strength is below the points
     // those six tasks plus its predicted rest would give with raw credit
     const p = adj.get('perfect'), ran = TASKS.slice(0, 6);
@@ -90,7 +91,7 @@ test('a config\'s own results are not in its prior: a lone config\'s range is th
         // ...and it is wider than the double-counted prior gave (variance 0.35^2 + 1/(own info + 1/tau^2), centre theta - eps,
         // eps being theta - mu for a lone config at the baseline here up to its share; using theta - eps ~ alpha)
         let info = 0; for (const [t, , w] of cells) { const p = sig(adj.taskDiscrimination.get(t) * (a.theta - adj.taskDifficulty.get(t) - adj.meanB)); info += w * adj.taskDiscrimination.get(t) ** 2 * p * (1 - p); }
-        const alpha = adj.models.get(g.m.weightsKey).theta;
+        const alpha = adj.models.get(g.m.weightsKey).alpha;
         const [olo, ohi] = post(cells, alpha, vE + 1 / (info + 1 / (tau * tau)));
         assert.ok(a.hi - a.lo > (S(adj, ohi) - S(adj, olo)) / 100, `${key}: wider than the old double-counted prior`);
     }
@@ -108,7 +109,7 @@ test('a config\'s range narrows with what its model\'s OTHER configs show, not w
     assert.ok(Math.abs((main.hi - main.lo) - (mainAlone.hi - mainAlone.lo)) < 0.03, `${main.hi - main.lo} vs ${mainAlone.hi - mainAlone.lo}`);
 });
 
-test('the model range is alpha +- 1.96 sd through S, sd from every config\'s information plus the population prior', async () => {
+test('the model range is its ability +- 1.96 sd through S, sd from every config\'s information plus the population prior', async () => {
     const L = await loadLb();
     const groups = corpus(), adj = L.difficultyAdjusted(groups);
     const { tau } = adj.abilityPrior, m = adj.models.get('A');

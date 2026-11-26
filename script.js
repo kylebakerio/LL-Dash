@@ -148,6 +148,9 @@ let deviceDetectPending = false;
 let deviceDetectSeq = 0;
 function devicePendingReason() { return deviceDetectPending && currentEngine() !== 'strata' ? 'Detecting this build\'s devices…' : null; }
 let manualDeviceIds = ''; // local device ids typed while detection is failing
+// The launcher's Projection switch (2026-11-21; renderProjectionRow below): whether it is asked for, and the last preview's answer
+let projectionAsk = false;
+let lastProjectionInfo = null;
 const escAttr = (v) => escapeHtml(String(v ?? '')).replace(/"/g, '&quot;');
 
 // Active Session Trackers for CSV
@@ -182,11 +185,13 @@ let laneSum = null;
 let lanesDriveAverages = false;
 let laneAvgLastAt = 0;
 let stoppedIdleApplied = false;   // the 'stopped' status branch's one-time idle reset has run
-// Queue lanes busy right now (from the last fresh lanes poll), for the engine pill.
+// Queue lanes busy right now (from the last fresh lanes poll), for the engine pill. Busy = not idle, as the server
+// judged it from the lane's engine or its proxy tap (2026-10-29: the old `active !== false` test was the tap's word
+// alone, so a lane serving without a proxy read idle here and the 'stopped' branch zeroed the cards).
 function queueLanesBusy() {
     const L = window.__lanesLive;
     if (!L || !(Date.now() - L.at < 8000)) return [];
-    return (L.lanes || []).filter((l) => l.active !== false && l.phase && l.phase !== 'idle');
+    return (L.lanes || []).filter((l) => !l.own && !!l.phase && l.phase !== 'idle');   // own: this dashboard's server (2026-11-02), not the queue
 }
 function renderQueueBadge() {
     const badge = document.getElementById('engine-status');
@@ -702,6 +707,36 @@ function setHardwareConfigLocked(locked) {
     hwc.classList.toggle('pointer-events-none', locked);
 }
 
+// --- Boot overlay phases (2026-11-01) ---
+// The overlay's subtitle used to be one static line, and once a launch had finished its
+// "Model Loaded!" text stayed on the element -- so every later launch read as already
+// loaded while it was still loading (Kyle: 'the "initializing model" screen says "Model
+// Loaded!" ... while it is loading'). The subtitle now resets on every new launch and
+// walks the real steps by classifying the server's own log lines as they stream by.
+const BOOT_PHASE_FIRST = 'Starting the server...';
+const BOOT_PHASES = [
+    [/queue-serve/i, 'Starting the engine launcher...'],
+    [/loading model|load_model: loading/i, 'Reading model weights...'],
+    [/page-locked|complement|reclaimed cache/i, 'Pinning experts in host memory (this is the slow part)...'],
+    [/offloading|offloaded \d+ \/ \d+/i, 'Offloading layers to the GPUs...'],
+    [/llm_load_tensors|load tensors/i, 'Copying weights into VRAM...'],
+    [/hipBLASLt tuning|tuning enabled/i, 'Loading tuned GPU kernels...'],
+    [/load_model: initializing|n_ctx_slot|kv_unified|n_slots/i, 'Building the context...'],
+    [/chat template|system prompt/i, 'Wiring the chat template...'],
+    [/model loaded/i, 'Warming up...'],
+    [/listening|session is up|server is up/i, 'Almost there...'],
+];
+let bootPhaseShown = '', bootLoaded = false;
+function noteBootPhase(line) {
+    if (!bootOverlayWanted || bootLoaded) return;
+    for (const [re, text] of BOOT_PHASES) {
+        if (re.test(line)) {
+            if (text !== bootPhaseShown) { bootPhaseShown = text; document.getElementById('boot-status-text').innerText = text; }
+            return;
+        }
+    }
+}
+
 // --- THE SSE HANDLER ---
 let lastLaunchCommand = '';
 // Tracks the config that actually booted the currently-running server (as
@@ -738,6 +773,7 @@ function handleSseMessage(e) {
         displayErrorInUI(data.error);
     } else if (data.log) {
         appendLogToUI(data.log);
+        noteBootPhase(data.log);
         if (data.log.startsWith('PREFILL_PROGRESS:')) {
             // PREFILL_PROGRESS:<progress 0-1>:<cumulativeTps>:<nTokens>:<instantTps>
             // llama.cpp only reports the CUMULATIVE rate, which decays across a
@@ -793,7 +829,9 @@ function handleSseMessage(e) {
                 // it's the one place that can drive Avg Speed correctly for all
                 // of them -- submitPrompt's own calls were removed in favor of
                 // this single source.
-                saveMetricsToAverages(payload.promptTps, payload.genTps, payload.promptTokens, payload.genTokens);
+                // ...except while the lanes answer drives the averages (2026-11-02): it lists this dashboard's own server
+                // too (lib/lanetps.js ownServerLane), so its ticks already counted this request.
+                if (!lanesDriveAverages) saveMetricsToAverages(payload.promptTps, payload.genTps, payload.promptTokens, payload.genTokens);
             } catch (e) { /* malformed payload -- ignore this one, not worth breaking the SSE handler over */ }
         }
         else if (data.log.startsWith('CTX_LIVE:')) {
@@ -831,6 +869,10 @@ function handleSseMessage(e) {
     const bootProgressFill = document.getElementById('boot-progress-fill');
 
     if (data.loadStartTime > 0 && !uiTimerInterval) {
+        // A new launch starts the overlay's subtitle fresh (never the previous
+        // launch's "Model Loaded!") and the phase classifier with it.
+        bootPhaseShown = BOOT_PHASE_FIRST; bootLoaded = false;
+        bootStatusText.innerText = BOOT_PHASE_FIRST;
         // A new model launch means a new config -- carrying the previous
         // config's requests in the running averages makes the number an
         // uninterpretable blend of two setups (e.g. pre- and post-ngram
@@ -1029,6 +1071,7 @@ function handleSseMessage(e) {
         if (uiTimerInterval) { clearInterval(uiTimerInterval); uiTimerInterval = null; }
         bootProgressFill.style.width = '100%';
         
+        bootLoaded = true;
         bootStatusText.innerText = 'Model Loaded!';
         badge.className = `status-pill ${data.state === 'ready' ? 'is-running' : 'is-warn'} flex-1`;
         badge.innerHTML = `<span class="h-2 w-2 rounded-full bg-green-500 animate-pulse"></span> ${data.state === 'ready' ? 'RUNNING' : 'BOOTING...'}`;
@@ -1042,6 +1085,35 @@ function handleSseMessage(e) {
     }
 }
 connectSSE();
+
+// --- opencode compaction anchor switch (2026-11-01, Kyle) ---
+// One checkbox for the published opencode-compaction-anchor plugin. The server owns the
+// file edit (lib/anchor.js): the entry carries the plugin's own defaults, i.e. exactly
+// the two tested parts -- re-insert the original request after each compaction, and the
+// task checklist + the todowrite push. The row only shows when the plugin repo is
+// installed; an unparseable opencode.json is surfaced as a note, never guessed around.
+(() => {
+    const row = document.getElementById('anchor-row');
+    const box = document.getElementById('opencode-anchor-toggle');
+    const note = document.getElementById('anchor-note');
+    if (!row || !box) return;
+    const show = (st) => {
+        if (!st.installed) { row.classList.add('hidden'); return; }
+        row.classList.remove('hidden'); row.classList.add('flex');
+        box.checked = !!st.enabled;
+        if (st.problem) { note.textContent = st.problem; note.classList.add('text-red-400'); }
+        else { note.textContent = st.enabled ? 'on: re-insert + task checklist (desktop opencode; benchmark rows unaffected)' : 'keeps the request and a task checklist through compaction'; note.classList.remove('text-red-400'); }
+    };
+    const refresh = async () => { try { show(await (await fetch('/api/opencode/anchor')).json()); } catch (e) { /* no endpoint in this build */ } };
+    box.addEventListener('change', () => {
+        box.disabled = true;
+        fetch('/api/opencode/anchor', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: box.checked }) })
+            .then((r) => r.json()).then(show)
+            .catch(() => { box.checked = !box.checked; })
+            .finally(() => { box.disabled = false; });
+    });
+    refresh();
+})();
 
 // --- Item #22: Persist last launch config to localStorage ---
 const LAST_LAUNCH_CONFIG_KEY = 'last_launch_config';
@@ -1161,10 +1233,13 @@ async function applyConfigToUI(config, loadOpts) {
     document.getElementById('jinja-toggle').checked = !!config.jinja;
     document.getElementById('server-chat-template-file').value = config.chatTemplateFile || '';
 
-    // Restore multimodal (mmproj). A config with a path keeps it (it's the
+    // The projector path (multimodal / mmproj). A config with a path keeps it (it's the
     // user's unless it's just the discovered one); a config without one gets
-    // the path discovered for its model.
-    document.getElementById('mmproj-toggle').checked = !!config.mmprojEnabled;
+    // the path discovered for its model. The Images switch itself is per launch (2026-11-13): every load starts with it
+    // off and the projector in system RAM, whatever the config says (setImagesOff).
+    setImagesOff();
+    // The Projection switch is a setting (2026-11-21): the config's own, on or off
+    setProjectionAsk(window.LaunchProjection ? window.LaunchProjection.wantsProjection(config) : false);
     const discoveredMmproj = mmprojByModelPath.get(config.modelPath) || '';
     if (config.mmprojPath) {
         document.getElementById('server-mmproj-path').value = config.mmprojPath;
@@ -1173,12 +1248,6 @@ async function applyConfigToUI(config, loadOpts) {
         document.getElementById('server-mmproj-path').value = discoveredMmproj;
         mmprojPathIsAuto = true;
     }
-    // The checkbox reads "offload to system RAM", the inverse of the stored
-    // mmprojOffload flag (true = VRAM, llama.cpp's own default). System RAM
-    // is the dashboard's default, so it's checked unless a config explicitly
-    // asked for VRAM with mmprojOffload:true.
-    document.getElementById('mmproj-offload-toggle').checked = config.mmprojOffload !== true;
-
     // Restore load mode
     document.getElementById('server-load-mode').value = config.loadMode || '';
 
@@ -1252,10 +1321,21 @@ function currentEngine() {
 // 2026-10-17: + pipeline windows (0 is a value: off), resident budget, GPUs, layer split and the two env switches
 // (lib/strata.js OVERRIDE_KEYS). A field this page's index.html does not have yet reads as blank.
 const STRATA_TEXT = (id) => { const v = String(document.getElementById(id)?.value || '').trim(); return v || null; };
+// The picked base config's entry in the last /api/strata/configs answer (null before it has answered), and whether it is a
+// Project Maya config (2026-11-21, lib/maya.js: `kind: 'maya'`).
+function strataBaseEntry() {
+    const sel = document.getElementById('strata-base');
+    return sel ? (strataCatalog.configs || []).find((x) => x.path === sel.value) || null : null;
+}
+const mayaBaseSelected = () => { const c = strataBaseEntry(); return !!(c && c.kind === 'maya'); };
+// a Maya config takes only its context, the sampling fields and the Projection switch (its refusal-ablation default,
+// lib/maya.js OVERRIDE_KEYS): the Strata-only fields are hidden for it (showStrataBase) and never sent, so a value left in
+// one cannot get its launch refused
+const MAYA_FORM_KEYS = ['maxContext', 'temperature', 'topK', 'topP', 'projection'];
 function strataOverridesFromUI() {
     const n = (id) => numFieldOrNull(id, parseFloat);
     const pw = STRATA_TEXT('strata-pipeline-windows');
-    return {
+    const o = {
         maxContext: n('strata-max-context'),
         kv: document.getElementById('strata-kv')?.value || null,
         kvResident: n('strata-kv-resident'),
@@ -1272,7 +1352,10 @@ function strataOverridesFromUI() {
         temperature: numFieldOrNull('server-temp', parseFloat),
         topK: numFieldOrNull('server-top-k', parseInt),
         topP: numFieldOrNull('server-top-p', parseFloat),
+        // the Projection switch (2026-11-21): an override, saved with a profile; sent only when on (off = no key at all)
+        ...(projectionAsk ? { projection: true } : {}),
     };
+    return mayaBaseSelected() ? Object.fromEntries(Object.entries(o).filter(([k]) => MAYA_FORM_KEYS.includes(k))) : o;
 }
 
 // The last /api/strata/configs answer (loadStrataConfigs), for the install line and the "base" placeholders.
@@ -1291,7 +1374,15 @@ function showStrataBase() {
     const c = sel ? (strataCatalog.configs || []).find((x) => x.path === sel.value) : null;
     const ins = c ? (strataCatalog.installs || []).find((i) => i.dir === c.install) : null;
     const info = document.getElementById('strata-install-info');
-    if (info) {
+    // a Maya config (2026-11-21): the Strata-only fields hidden; its model and what its launch needs under the picker
+    const maya = !!(c && c.kind === 'maya');
+    document.querySelectorAll('#group-strata .strata-only').forEach((el) => el.classList.toggle('hidden', maya));
+    if (!maya) renderMayaInfo(null);
+    if (info && maya) {
+        const ram = c.ram ? ` · needs ${c.ram.needGib} GiB free to launch (RAM tier ${c.ram.ramGib} + headroom ${c.ram.headroomGib} + margin ${c.ram.marginGib})` : '';
+        info.textContent = `${(ins && ins.label) || c.install || ''} · ${(c.model && c.model.display) || c.name}${ram}`;
+        info.title = ins && ins.serveScript ? ins.serveScript : '';
+    } else if (info) {
         if (!c) info.textContent = '';
         else {
             const first = (strataCatalog.installs || [])[0];
@@ -1318,6 +1409,7 @@ function showStrataBase() {
 // llama-server) and regenerate the command preview.
 function setEngine(engine) {
     const strata = engine === 'strata';
+    setImagesOff();   // per launch (2026-11-13): another engine is another launch
     const show = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('hidden', !on); };
     show('llama-model-row', !strata);
     show('llama-compute-box', !strata);
@@ -1351,8 +1443,15 @@ async function loadStrataConfigs() {
         for (const c of (data.configs || [])) {
             const opt = document.createElement('option');
             opt.value = c.path;
-            opt.textContent = c.name.replace(/^strata-/, '').replace(/\.json$/, '');
+            opt.textContent = c.name.replace(/^(?:strata|maya)-/, '').replace(/\.json$/, '');
             opt.title = c.path;
+            // 2026-11-11: a config whose weights / pack / engine are not on this machine (lib/strata.js missingFiles) says so
+            // instead of failing at load; it stays pickable (a file can come back from cold storage)
+            if (Array.isArray(c.missing) && c.missing.length) {
+                opt.textContent += ' — files missing';
+                opt.title = `${c.path}\nnot on this machine:\n${c.missing.join('\n')}`;
+                opt.dataset.missing = String(c.missing.length);
+            }
             if (installs.length > 1 && c.install) {
                 if (!groups.has(c.install)) {
                     const g = document.createElement('optgroup');
@@ -1380,6 +1479,8 @@ async function loadStrataConfigs() {
 function applyStrataProfileToUI(config) {
     const el = document.getElementById('engine-select');
     if (el && el.value !== 'strata') { el.value = 'strata'; setEngine('strata'); }
+    setImagesOff();   // the Images switch is per launch (2026-11-13): a profile never brings it in
+    setProjectionAsk(window.LaunchProjection ? window.LaunchProjection.wantsProjection(config) : false);   // a setting (2026-11-21): the profile's own
     const base = document.getElementById('strata-base');
     if (config.strataBase && [...base.options].some(o => o.value === config.strataBase)) base.value = config.strataBase;
     else if (config.strataBase) strataPendingBase = config.strataBase; // options not loaded yet
@@ -1425,6 +1526,8 @@ function buildConfigFromUI() {
             engine: 'strata',
             strataBase: document.getElementById('strata-base').value,
             ...strataOverridesFromUI(),
+            // the Images switch (2026-11-13): a launch option beside the overrides, never one of them (lib/strata.js)
+            ...(imagesOn() ? { images: true } : {}),
         };
     }
     const specTypes = getCheckedSpecTypes();
@@ -1466,14 +1569,17 @@ function buildConfigFromUI() {
         nCpuMoe: numFieldOrNull('server-n-cpu-moe', parseInt),
         jinja: document.getElementById('jinja-toggle').checked,
         chatTemplateFile: document.getElementById('server-chat-template-file').value.trim() || null,
-        mmprojEnabled: document.getElementById('mmproj-toggle').checked,
+        // the Images switch (Model section, 2026-11-13); greyed out = this launch has no projector, so never on
+        mmprojEnabled: imagesOn(),
         mmprojPath: document.getElementById('server-mmproj-path').value.trim() || null,
         // Checkbox is "keep in RAM" (checked); the stored flag is the GPU-
         // offload flag server4.js reads, so it's the inverse.
         mmprojOffload: !document.getElementById('mmproj-offload-toggle').checked,
         loadMode: document.getElementById('server-load-mode').value || null,
         verbosity: numFieldOrNull('server-verbosity', parseInt),
-        argString: document.getElementById('extra-args').value.trim() || null
+        argString: document.getElementById('extra-args').value.trim() || null,
+        // the Projection switch (Model section, 2026-11-21): sent only when on, so a launch with it off is the config it always was
+        ...(projectionAsk ? { projection: true } : {}),
     };
 }
 
@@ -1567,6 +1673,132 @@ document.getElementById('btn-flag-reference-close').addEventListener('click', ()
 });
 document.getElementById('flag-reference-search').addEventListener('input', (e) => renderFlagReference(e.target.value));
 
+// --- Images (2026-11-13, Kyle: "the dash launcher should allow enabling image features") ---
+// The Model section's Images switch (#mmproj-toggle) works per launch. It is off at page load, at every profile load and
+// at every engine switch (setImagesOff), and a profile is never saved with it on (saveCurrentConfig, LaunchImages.forSave).
+// llama-server: it writes mmprojEnabled, so buildLlamaArgs adds --mmproj <Template & vision's projector> and, while
+// "projector in system RAM" is ticked, --no-mmproj-offload. Strata: it sends `images: true` beside the overrides, so the
+// server writes a copy of the base config with --vision and the CPU picture reader (lib/images.js). Every preview answer
+// says whether this launch can read pictures (`images`); renderImagesRow shows that, greys the switch out with the
+// missing file named, or hides the row where the engine reads none.
+function imagesOn() {
+    const t = document.getElementById('mmproj-toggle');
+    return !!(t && t.checked && !t.disabled);
+}
+function setImagesOff() {
+    const t = document.getElementById('mmproj-toggle');
+    if (t) t.checked = false;
+    const ram = document.getElementById('mmproj-offload-toggle');
+    if (ram) ram.checked = true;
+}
+let lastImagesInfo = null;   // the last preview's `images`, so a click on the switch redraws the row at once
+function renderImagesRow(info) {
+    lastImagesInfo = info || null;
+    const row = document.getElementById('images-row');
+    const toggle = document.getElementById('mmproj-toggle');
+    if (!row || !toggle || !window.LaunchImages) return;
+    const ram = document.getElementById('mmproj-offload-toggle');
+    const st = window.LaunchImages.rowState(info, { wanted: toggle.checked, ram: ram ? ram.checked : true });
+    row.classList.toggle('hidden', !st.visible);
+    toggle.disabled = !st.enabled;
+    const status = document.getElementById('images-status');
+    if (status) {
+        status.textContent = st.status;
+        status.classList.remove('text-gray-500', 'text-amber-400', 'text-green-400');
+        status.classList.add(st.tone === 'warn' ? 'text-amber-400' : st.tone === 'ok' ? 'text-green-400' : 'text-gray-500');
+    }
+    const detail = document.getElementById('images-detail');
+    if (detail) { detail.textContent = st.detail; detail.title = st.title; }
+    const cost = document.getElementById('images-cost');
+    if (cost) cost.title = (info && info.cost) || '';
+    const costLine = document.getElementById('images-costline');
+    if (costLine) { costLine.textContent = st.costLine; costLine.title = (info && info.cost) || ''; }
+    // "in system RAM" (2026-11-13, Kyle: "grey out the 'projector on the card' image option when it doesn't fit, with a
+    // tooltip on hover explaining why"): unticking it is the card, offered only when the answer's `onCard` says it fits
+    // (lib/projfit.js); otherwise ticked and greyed out. The tooltip sits on the whole label too: a disabled input shows
+    // no tooltip in some browsers.
+    const ramRow = document.getElementById('images-ram-row');
+    if (ramRow) {
+        ramRow.classList.toggle('hidden', !st.ramVisible);
+        ramRow.classList.toggle('opacity-50', st.ramVisible && !st.ramEnabled);
+        ramRow.classList.toggle('cursor-not-allowed', st.ramVisible && !st.ramEnabled);
+        ramRow.title = st.ramTitle || '';
+    }
+    if (ram) { ram.disabled = !st.ramEnabled; ram.title = st.ramTitle || ''; }
+    const ramLabel = document.getElementById('images-ram-label');
+    if (ramLabel) ramLabel.textContent = st.ramLabel;
+    const ramHelp = document.getElementById('images-ram-help');
+    if (ramHelp) {
+        if (ramHelp.dataset.llamaTitle === undefined) ramHelp.dataset.llamaTitle = ramHelp.title;
+        ramHelp.title = st.ramHelp || ramHelp.dataset.llamaTitle;
+    }
+    // on, but this launch cannot read pictures (another model or base config, a file gone): off, and preview again
+    if (toggle.checked && !st.enabled) { toggle.checked = false; refreshCommandPreview(); }
+    // the projector was on the card, and the card no longer fits it (another context, model or card): back to system RAM
+    else if (ram && st.ramForced) { ram.checked = true; refreshCommandPreview(); }
+}
+
+// --- Projection (2026-11-21, Kyle: "Make sure our launcher allows selecting this projection mode for Avalon, strata, etc.") ---
+// The Model section's Projection switch (#projection-toggle): the refusal-direction control vector of dashboard.config.json
+// `projection` (lib/projection.js). A SETTING, unlike Images: `projectionAsk` is restored from every profile / config load
+// (setProjectionAsk), kept across an engine switch, saved with a profile, and sent as `projection: true` (llama-server:
+// buildLlamaArgs adds --control-vector-scaled / --control-vector-layer-range / --control-vector-mode project; Strata: a
+// <base>-esp copy with --cvec-mode project). Every preview answer says whether this launch can take it (`projection`);
+// renderProjectionRow greys the switch out with the reason. It never turns itself off: on where it cannot be, it stays
+// clickable and the server refuses the launch with the reason (a launch without it would be a stock run).
+// (projectionAsk / lastProjectionInfo are declared at the top of this file: a config can be restored before this point runs)
+// A Maya config's line under the picker (2026-11-21, /api/strata/preview `maya`): a launcher that cannot run, and whether
+// the free memory its RAM tier needs is there now (the launch gate refuses below it; "launch anyway" lifts that).
+function renderMayaInfo(m) {
+    const el = document.getElementById('maya-info');
+    if (!el) return;
+    const lines = [];
+    let warn = false;
+    if (m && m.launcherProblem) { lines.push(`Launcher: ${m.launcherProblem}`); warn = true; }
+    if (m && m.ram) {
+        const free = m.ram.availableMib == null ? null : (Math.round(m.ram.availableMib / 102.4) / 10).toFixed(1);
+        if (m.ram.enough === false) { lines.push(`Free memory now ${free} GiB, below the ${m.ram.needGib} GiB this launch needs: it is refused until queue items or other programs free it.`); warn = true; }
+        else if (free != null) lines.push(`Free memory now ${free} GiB (needs ${m.ram.needGib} GiB).`);
+    }
+    if (m) lines.push('It claims every card its config names ("gpu"): refused while a queue item runs on any of them.');
+    el.textContent = lines.join(' ');
+    el.classList.toggle('hidden', !lines.length);
+    el.classList.toggle('text-amber-400', warn);
+    el.classList.toggle('text-gray-500', !warn);
+}
+function setProjectionAsk(on) {
+    projectionAsk = !!on;
+    const t = document.getElementById('projection-toggle');
+    if (t) t.checked = projectionAsk;
+}
+function renderProjectionRow(info) {
+    lastProjectionInfo = info || null;
+    const row = document.getElementById('projection-row');
+    const toggle = document.getElementById('projection-toggle');
+    if (!row || !toggle || !window.LaunchProjection) return;
+    const st = window.LaunchProjection.rowState(info, { wanted: projectionAsk });
+    row.classList.toggle('hidden', !st.visible);
+    toggle.checked = st.checked;
+    toggle.disabled = !st.enabled;
+    const status = document.getElementById('projection-status');
+    if (status) {
+        status.textContent = st.status;
+        status.classList.remove('text-gray-500', 'text-amber-400', 'text-green-400');
+        status.classList.add(st.tone === 'warn' ? 'text-amber-400' : st.tone === 'ok' ? 'text-green-400' : 'text-gray-500');
+    }
+    const detail = document.getElementById('projection-detail');
+    if (detail) { detail.textContent = st.detail; detail.title = st.title; }
+    const help = document.getElementById('projection-help');
+    if (help) help.title = st.title || (info && info.cost) || '';
+    const rowLine = document.getElementById('projection-rowline');
+    if (rowLine) rowLine.textContent = st.rowLine;
+}
+document.getElementById('projection-toggle')?.addEventListener('change', (e) => {
+    projectionAsk = !!e.target.checked;
+    renderProjectionRow(lastProjectionInfo);
+    refreshCommandPreview();
+});
+
 // --- Raw launch command box: a read-only, always-regenerated preview of what
 // will actually be spawned (see server4.js /api/start's rawCommand branch --
 // it still sends this box's literal text, so what you see here is exactly
@@ -1613,7 +1845,7 @@ function refreshCommandPreview() {
                 const res = await fetch('/api/strata/preview', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ base: document.getElementById('strata-base').value, overrides: strataOverridesFromUI() })
+                    body: JSON.stringify({ base: document.getElementById('strata-base').value, overrides: strataOverridesFromUI(), ...(imagesOn() ? { images: true } : {}) })
                 });
                 data = await res.json();
             } else {
@@ -1624,6 +1856,12 @@ function refreshCommandPreview() {
                 });
                 data = await res.json();
             }
+            // whether this launch can read pictures, from the same answer (2026-11-13); may switch Images off and preview again
+            renderImagesRow(data.images || null);
+            // whether this launch can take the projection (2026-11-21); never switches it off by itself
+            renderProjectionRow(data.projection || null);
+            // a Maya config (2026-11-21): free memory for its RAM tier now, and a launcher that cannot run
+            renderMayaInfo(currentEngine() === 'strata' ? (data.maya || null) : null);
             if (data.command) {
                 box.value = data.command;
                 statusEl.textContent = '';
@@ -1632,6 +1870,11 @@ function refreshCommandPreview() {
                 // (`busy` is per physical card: "RX 7900 XTX #2 (ROCm1) is running queue item 904 (fill) on lane ...")
                 showDeviceWarnings((data.warnings || []).concat(TV.busyWarnings(data.busy)));
             } else {
+                // 2026-11-21 (Maya stage): the box empties when the server refuses this launch. It kept the PREVIOUS
+                // preview's command, which Load Model sends as written: picking a Maya config whose launcher cannot run left a
+                // Strata command in the box, and a refused Projection left the command without it (a silent stock run). An
+                // empty box makes /api/start build the launch from the form, which answers with the same reason.
+                box.value = '';
                 statusEl.textContent = data.error || 'preview failed';
             }
         } catch (e) {
@@ -1665,7 +1908,9 @@ document.getElementById('btn-start-server').addEventListener('click', () => {
         if (res.status !== 409) return;
         const j = await res.json().catch(() => ({}));
         if (j.code === 'UNAVAILABLE_HERE' && !flags.allowUnavailable) {
-            if (window.confirm(`${j.error}\n\nLaunch anyway? llama-server will most likely refuse to load.`)) return attempt({ ...flags, allowUnavailable: true });
+            // (a Maya config short of free memory, 2026-11-21: launched anyway it pins its whole RAM tier regardless)
+            const risk = currentEngine() === 'strata' && mayaBaseSelected() ? 'Maya pins its whole RAM tier whatever is free: the machine can swap or stall.' : 'llama-server will most likely refuse to load.';
+            if (window.confirm(`${j.error}\n\nLaunch anyway? ${risk}`)) return attempt({ ...flags, allowUnavailable: true });
             return;
         }
         if (j.code === 'CARD_BUSY' && !flags.force) {
@@ -1690,6 +1935,9 @@ document.getElementById('btn-start-server').addEventListener('click', () => {
     const el = document.getElementById(id);
     if (el) el.addEventListener(el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input', refreshCommandPreview);
 });
+
+// The Images row redraws at once on a click; the preview that follows (wired above) brings the flags and a fresh answer.
+['mmproj-toggle', 'mmproj-offload-toggle'].forEach(id => document.getElementById(id)?.addEventListener('change', () => renderImagesRow(lastImagesInfo)));
 
 // Strata engine: switching engines, or touching a base/override field, regenerates the
 // queue-serve.sh preview. (The shared sampling fields are already wired above.)
@@ -1838,8 +2086,16 @@ async function saveCurrentConfig() {
         : 'Profile name:';
     const name = prompt(promptMsg, defaultName);
     if (!name) return;
-    const config = buildConfigFromUI();
-    config.rawCommand = document.getElementById('raw-launch-command').value.trim();
+    // Never saved with Images on (2026-11-13): the switch is per launch, and a `bench · ` profile becomes a queue preset
+    // (lib/queue.js), which must stay text only. With it on, the stored command is the same launch previewed without it.
+    const asked = buildConfigFromUI();
+    const config = window.LaunchImages ? window.LaunchImages.forSave(asked) : asked;
+    if (window.LaunchImages && window.LaunchImages.wantsImages(asked)) {
+        try { config.rawCommand = await previewCommandWithoutImages(config); }
+        catch (e) { alert(`Failed to save profile "${name}": ${e.message}. Turn Images off and save again.`); return; }
+    } else {
+        config.rawCommand = document.getElementById('raw-launch-command').value.trim();
+    }
     // `needs` (what a machine must have to run this: vendor, memory) is not a form field. Re-saving the profile that
     // is loaded keeps it; a save under a new name starts without.
     const prior = serverProfiles[name.trim()] && serverProfiles[name.trim()].config;
@@ -1852,6 +2108,19 @@ async function saveCurrentConfig() {
     } catch (e) {
         alert(`Failed to save profile "${name}": ${e.message}`);
     }
+}
+
+// The launch command of a config with Images off (a profile is saved with that one): the same preview the box shows.
+async function previewCommandWithoutImages(config) {
+    const strata = config.engine === 'strata';
+    const res = await fetch(strata ? '/api/strata/preview' : '/api/preview-command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(strata ? { base: config.strataBase, overrides: strataOverridesFromUI() } : { ...config, rawCommand: undefined }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!data.command) throw new Error(data.error || 'the launch command could not be built without Images');
+    return data.command;
 }
 
 // For ui/profilepicker (an ES module): a profile's fit on this machine from the page's own copy of /api/profiles
@@ -2608,12 +2877,48 @@ let laneChartStart = 0;
 // live block (both exact, ~1 Hz); tap = the request's exact prompt_per_second from the proxy tap;
 // stream / last = the tap fallback when the engine can't be polled (text-based, ~30% off).
 const LANE_SRC = { slots: '/slots', metrics: '/metrics', tap: 'last request', stream: 'tap estimate', 'stream~': 'tap estimate', last: 'last request' };
+// --- THE SIDEBAR AND MONITOR READ ONE ANSWER (2026-10-29) ---
+// Kyle: "currently seeing 0 t/s generating on the side telemetry bar but monitor is showing 60-80 t/s" and "I don't
+// understand why monitor and the sidebar telemetry should have diverging codepaths. it seems like they should 'just
+// match' automatically." They read two answers and judged them two ways: the sidebar skipped any lane its proxy tap
+// called inactive (`active` was the tap's word alone: a shell item's own server with no record proxy was generating at
+// 76 t/s), while Monitor's server cards drew every lane, from the telemetry tick. Now both draw THIS answer (the stream's
+// `lanes` tick, or the fallback poll), edges included: Monitor's cards print each lane's `shown` numbers and the
+// sidebar's cards print `totals`, their sum -- both made by the server (lib/lanetps.js shownRates / totalsOf). The two
+// functions below only read them; for an answer from a server started before 10-29 (no `shown` / `totals`) they apply
+// the same rule to its raw numbers: gen while generating, else 0; prefill while reading with a rate, else null ('-').
+function laneShown(l) {
+    if (l && l.shown && typeof l.shown === 'object') return l.shown;
+    const phase = (l && l.phase) || 'idle', r1 = (x) => Math.round(Number(x) * 10) / 10;
+    return { gen: phase === 'gen' && Number(l.gen) > 0 ? r1(l.gen) : 0, prefill: phase === 'prefill' && Number(l.prefill) > 0 ? r1(l.prefill) : null };
+}
+// A lanes answer -> the sidebar's numbers: { busy (any lane not idle: the lanes take the cards), servers, gen, prefill
+// (null: no lane is reading a prompt), prefilling }.
+function lanesView(j) {
+    if (j && j.totals && typeof j.totals === 'object') return j.totals;
+    const lanes = j && Array.isArray(j.lanes) ? j.lanes : [];
+    const shown = lanes.map(laneShown), reading = shown.filter((s) => s.prefill != null), r1 = (x) => Math.round(x * 10) / 10;
+    return { busy: lanes.some((l) => !!l.phase && l.phase !== 'idle'), servers: lanes.length,
+        gen: r1(shown.reduce((a, s) => a + (Number(s.gen) || 0), 0)),
+        prefill: reading.length ? r1(reading.reduce((a, s) => a + Number(s.prefill), 0)) : null, prefilling: reading.length };
+}
+// Monitor's server cards: this answer's lanes, each with the task it is on from the telemetry tick (runner / task /
+// index / total, from a results scan the server caches for 5 s). Every number on a card comes from this answer. `total`
+// on a card is the battery's task count; the lane record's own `total` (the prompt being read) is not shown there.
+function monitorLanes(j) {
+    const tick = (sessionTickSamples[sessionTickSamples.length - 1] || {}).lanes || [];
+    return ((j && j.lanes) || []).map((l) => {
+        const t = tick.find((x) => x.lane === l.lane) || {};
+        return { ...l, runner: t.runner ?? null, task: t.task ?? null, index: t.index ?? null, total: t.total ?? null };
+    });
+}
 function laneTooltip(j, key) {
     const phase = { gen: 'generating', prefill: 'prefilling', busy: 'between turns', idle: 'idle' };
     const lines = (j.lanes || []).map((l) => {
         const src = LANE_SRC[key === 'gen' ? l.genSrc : l.prefillSrc];
         const prog = key === 'prefill' && l.phase === 'prefill' && l.progress != null ? ` ${(l.progress * 100).toFixed(0)}%` : '';
-        return `${l.label}: ${(Number(l[key]) || 0).toFixed(1)} t/s (${phase[l.phase] || l.phase}${prog}${src ? ', ' + src : ''}${l.connected ? '' : ', tap not connected'})`;
+        const v = laneShown(l)[key];
+        return `${l.label}: ${v != null ? `${Number(v).toFixed(1)} t/s` : '-'} (${phase[l.phase] || l.phase}${prog}${src ? ', ' + src : ''}${l.connected ? '' : ', tap not connected'})`;
     });
     const how = key === 'gen'
         ? 'Each lane: its live decode rate (0 while it prefills or sits between turns).'
@@ -2626,21 +2931,21 @@ function laneTooltip(j, key) {
 // (seconds since the last poll), and counts those seconds only while some lane is in the phase -- the average
 // of what the Live card shows while work is happening. A lane's rate outside its phase is its last value
 // (sticky), so it is excluded. Gaps longer than 3 polls (tab hidden, server restart) are not counted.
+// 2026-10-29: the rates are the sidebar's own (lanesView: lanes in the phase, with a rate), every lane counted.
 function accumulateLaneAverages(j) {
     const now = Date.now(), dt = laneAvgLastAt ? (now - laneAvgLastAt) / 1000 : 0;
     laneAvgLastAt = now;
     if (!(dt > 0) || dt > (3 * LANES_IDLE_POLL_MS) / 1000) return;
-    const lanes = (j.lanes || []).filter((l) => l.active !== false);
-    const sum = (phase, f) => lanes.filter((l) => l.phase === phase && Number(l[f]) > 0).reduce((a, l) => a + Number(l[f]), 0);
-    const gen = sum('gen', 'gen'), pre = sum('prefill', 'prefill');
+    const v = lanesView(j);
+    const gen = Number(v.gen) || 0, pre = Number(v.prefill) || 0;
     if (gen > 0) { runningAverages.genTokens += gen * dt; runningAverages.genSeconds += dt; }
     if (pre > 0) { runningAverages.prefillTokens += pre * dt; runningAverages.prefillSeconds += dt; }
     if (gen > 0 || pre > 0) updateAverageUI();
 }
 // Prefill as the cards show it (2026-10-27, Kyle: "when there's no prefill happening, instead of leaving the last rate
 // populated, let's switch it to '-'"): only a lane reading a prompt right now has a prefill rate. A lane's `prefill` stays
-// on its last request's rate while it generates or runs a tool, so it is shown only in the prefill phase.
-const lanePrefilling = (l) => l.phase === 'prefill' && Number(l.prefill) > 0;
+// on its last request's rate while it generates or runs a tool, so it is shown only in the prefill phase -- since
+// 2026-10-29 that is laneShown(l).prefill (null = '-'), the server's rule.
 /** The Prefill card between reads (single-server paths; with lanes, renderLaneSum decides). */
 function showPrefillIdle() { if (!laneSum) document.getElementById('metric-prefill').innerText = '-'; }
 // One row per lane under the Prefill / Generation numbers (2026-10-27, Kyle: the one-line breakdown was cut off with an
@@ -2649,31 +2954,35 @@ function showPrefillIdle() { if (!laneSum) document.getElementById('metric-prefi
 const laneShortLabel = (l) => String(l.label || l.lane || '').replace(/\b(?:NVIDIA |AMD )?(?:GeForce |Radeon )?(?:RTX|RX) (?=\d)/g, '');
 function laneRowsHtml(lanes, key) {
     return lanes.map((l) => {
+        const s = laneShown(l);
         const v = key === 'prefill'
-            ? (lanePrefilling(l) ? Math.round(Number(l.prefill)).toLocaleString() : '-')
-            : Math.round(Number(l.gen) || 0).toLocaleString();
+            ? (s.prefill != null ? Math.round(Number(s.prefill)).toLocaleString() : '-')
+            : Math.round(Number(s.gen) || 0).toLocaleString();
         return `<div class="flex justify-between items-start gap-1"><span class="min-w-0 break-words">${escapeHtml(laneShortLabel(l))}</span><span class="shrink-0 text-gray-400">${v}</span></div>`;
     }).join('');
 }
-function renderLaneSum(j) {
+// The sidebar's numbers are lanesView's (the server's `totals`), each lane's row its laneShown -- what Monitor's card for
+// that lane prints. `series` false (an edge frame): the numbers only, the chart's 1 s series is left alone.
+function renderLaneSum(j, series = true) {
     const set = (id, fn) => { const el = document.getElementById(id); if (el) fn(el); };
+    const v = lanesView(j);
     const n = (j.lanes || []).length;
-    const prefilling = (j.lanes || []).filter(lanePrefilling);
-    set('metric-gen', (el) => { el.innerText = `${j.gen.toFixed(1)} t/s`; el.title = laneTooltip(j, 'gen'); });
+    const gen = Number(v.gen) || 0;
+    set('metric-gen', (el) => { el.innerText = `${gen.toFixed(1)} t/s`; el.title = laneTooltip(j, 'gen'); });
     set('metric-prefill', (el) => {
-        el.innerText = prefilling.length ? `${prefilling.reduce((a, l) => a + Number(l.prefill), 0).toFixed(1)} t/s` : '-';
+        el.innerText = v.prefill != null ? `${Number(v.prefill).toFixed(1)} t/s` : '-';
         el.title = laneTooltip(j, 'prefill');
     });
     set('metric-gen-tokens', (el) => { el.innerText = `${n} lane${n === 1 ? '' : 's'}`; });
     set('metric-prefill-tokens', (el) => { el.innerText = `${n} lane${n === 1 ? '' : 's'}`; });
     set('metric-gen-lanes', (el) => { el.innerHTML = laneRowsHtml(j.lanes || [], 'gen'); el.title = laneTooltip(j, 'gen'); el.classList.remove('hidden'); });
     set('metric-prefill-lanes', (el) => { el.innerHTML = laneRowsHtml(j.lanes || [], 'prefill'); el.title = laneTooltip(j, 'prefill'); el.classList.remove('hidden'); });
-    set('current-tps', (el) => { el.innerText = j.gen.toFixed(1); });
-    if (!tpsChart) return;
+    set('current-tps', (el) => { el.innerText = gen.toFixed(1); });
+    if (!series || !tpsChart) return;
     // prefill per lane, not the lanes' sum: each dot is one lane's reading
-    tpsHistory.push({ time: Math.floor((Date.now() - laneChartStart) / 1000), tps: j.gen, prefill: newPrefillReadings((j.lanes || []).map((l) => [l.lane, l.prefill])) });
+    tpsHistory.push({ time: Math.floor((Date.now() - laneChartStart) / 1000), tps: gen, prefill: newPrefillReadings((j.lanes || []).map((l) => [l.lane, l.prefill])) });
     if (tpsHistory.length > 30) tpsHistory.shift();
-    tpsHistoryFull.push({ time: new Date().toLocaleTimeString(), tps: j.gen });
+    tpsHistoryFull.push({ time: new Date().toLocaleTimeString(), tps: gen });
     if (tpsHistoryFull.length > 200) tpsHistoryFull.shift();
     refreshExpandedChartLive();
     drawTpsChart();
@@ -2695,22 +3004,27 @@ function applyLanesLive(j) {
     window.__lanesLive = j ? { ...j, at: Date.now() } : null;
     // ...and its prefill / generation strip, redrawn on arrival (2026-10-22: it waited for the view's own 1 s redraw).
     try { window.dispatchEvent(new Event('laneslive')); } catch (e) { /* no listener: fine */ }
-    // A phase edge the server pushed between its 1 s ticks (server4.js lanesEdge): for the strip only. The sidebar's
-    // series, chart and averages keep their 1 s cadence.
-    if (j && j.edge) return;
+    // A phase edge the server pushed between its 1 s ticks (server4.js lanesEdge) moves the NUMBERS at once, the
+    // sidebar's and Monitor's cards together (2026-10-29: it used to move only the strip, so for up to a second the two
+    // disagreed). The sidebar's series, chart and averages keep their 1 s cadence: only plain ticks add to them.
+    const edge = !!(j && j.edge);
+    const view = lanesView(j);
     // Any queue lane busy (even one): the lanes answer drives the sidebar averages. The server's
     // GEN_PROGRESS never fires for an engine its /slots poll can't read (Strata behind the record
     // proxy), so the delta path left the gen average at 0.0 (Kyle, 2026-10-01).
-    const anyActive = !!(j && (j.lanes || []).some((l) => l.active !== false && l.phase && l.phase !== 'idle'));
-    lanesDriveAverages = anyActive;
-    if (anyActive) accumulateLaneAverages(j); else laneAvgLastAt = 0;
-    // Any busy lane takes the cards -- one too: a lane off :8080 has no other source (2026-10-01).
-    if (j && anyActive) {
+    if (!edge) {
+        lanesDriveAverages = !!view.busy;
+        if (view.busy) accumulateLaneAverages(j); else laneAvgLastAt = 0;
+    }
+    // Any busy lane takes the cards -- one too: a lane off :8080 has no other source (2026-10-01). "Busy" is the
+    // server's word (lanesView), whichever source saw the work -- the engine or the proxy tap (2026-10-29).
+    if (j && view.busy) {
         if (!laneSum) { laneChartStart = Date.now(); resetTpsHistory(); }   // fresh chart for the lanes' series
         laneSum = j;
-        renderLaneSum(j);
+        renderLaneSum(j, !edge);
         if (lastKnownServerState === 'stopped' && !externalWasActive) renderQueueBadge();
     } else if (laneSum) clearLaneSum();
+    if (isMonitorModeActive) renderMonitorServers(monitorLanes(j));   // Monitor's cards: the same answer
 }
 async function pollLanesLive() {
     try { applyLanesLive(await (await fetch('/api/lanes/live', { cache: 'no-store' })).json()); }
@@ -3008,17 +3322,20 @@ async function submitPrompt() {
         loadTime: currentLoadTime 
     };
 
-    // Reset charts
-    resetTpsHistory();
-    drawTpsChart();
+    // Reset charts -- not while queue lanes hold the sidebar (laneSum, 2026-10-29): this chat's own numbers would
+    // overwrite their sum every second, and Monitor's cards, the same answer as the sum, would no longer match it. The
+    // chat bubble keeps this request's own numbers either way.
+    if (!laneSum) { resetTpsHistory(); drawTpsChart(); }
     livePrefillTps = null; // stale prefill from the previous request must not plot into this one
     lastThinkTps = 0; lastAnswerTps = 0; // stale per-phase rates from the previous request must not plot into this one
 
-    // Reset live numbers
-    document.getElementById('metric-prefill').innerText = '-';
-    document.getElementById('metric-prefill-tokens').innerText = '0 tokens';
-    document.getElementById('metric-gen').innerText = '0.0 t/s';
-    document.getElementById('metric-gen-tokens').innerText = '0 tokens';
+    // Reset live numbers (the lanes' sum keeps the cards while a queue lane is busy: see "Reset charts")
+    if (!laneSum) {
+        document.getElementById('metric-prefill').innerText = '-';
+        document.getElementById('metric-prefill-tokens').innerText = '0 tokens';
+        document.getElementById('metric-gen').innerText = '0.0 t/s';
+        document.getElementById('metric-gen-tokens').innerText = '0 tokens';
+    }
 
     // Calculate context limit and estimate prompt tokens
     currentContextLimit = parseInt(document.getElementById('server-ctx').value) || 110000;
@@ -3069,21 +3386,24 @@ async function submitPrompt() {
         const thinkTps = thinkTokenCount / dtSec; thinkTokenCount = 0;
         const answerTps = contentTokenCount / dtSec; contentTokenCount = 0;
         lastThinkTps = thinkTps; lastAnswerTps = answerTps;
-        document.getElementById('current-tps').innerText = tps.toFixed(1);
-        document.getElementById('metric-gen').innerText = `${tps.toFixed(1)} t/s`;
-        
-        // During the prefill phase (no token generated yet), record the latest
-        // prefill t/s reported by the server's PREFILL_PROGRESS broadcasts so
-        // it plots as a dot on the chart's prefill strip; once generation
-        // starts the entry gets none and only the gen line advances.
-        tpsHistory.push({ time: Math.floor((Date.now()-startTime)/1000), tps, prefill: timeToFirstToken === 0 ? newPrefillReadings([['own', livePrefillTps]]) : [] });
-        if(tpsHistory.length > 30) tpsHistory.shift();
-        // Full history for expand modal
-        tpsHistoryFull.push({ time: new Date().toLocaleTimeString(), tps });
-        if (tpsHistoryFull.length > 200) tpsHistoryFull.shift();
-        refreshExpandedChartLive();
+        // The sidebar's speed and chart: this chat's own count, unless queue lanes hold them (laneSum, see "Reset charts")
+        if (!laneSum) {
+            document.getElementById('current-tps').innerText = tps.toFixed(1);
+            document.getElementById('metric-gen').innerText = `${tps.toFixed(1)} t/s`;
 
-        drawTpsChart();
+            // During the prefill phase (no token generated yet), record the latest
+            // prefill t/s reported by the server's PREFILL_PROGRESS broadcasts so
+            // it plots as a dot on the chart's prefill strip; once generation
+            // starts the entry gets none and only the gen line advances.
+            tpsHistory.push({ time: Math.floor((Date.now()-startTime)/1000), tps, prefill: timeToFirstToken === 0 ? newPrefillReadings([['own', livePrefillTps]]) : [] });
+            if(tpsHistory.length > 30) tpsHistory.shift();
+            // Full history for expand modal
+            tpsHistoryFull.push({ time: new Date().toLocaleTimeString(), tps });
+            if (tpsHistoryFull.length > 200) tpsHistoryFull.shift();
+            refreshExpandedChartLive();
+
+            drawTpsChart();
+        }
 
         if (timeToFirstToken === 0) {
             const elapsed = fmtDuration((Date.now() - startTime) / 1000);
@@ -3099,7 +3419,7 @@ async function submitPrompt() {
         // Dynamic Context growth during streaming
         const liveContext = estimatedPromptTokens + totalTokensGenerated;
         updateContextUI(liveContext, currentContextLimit);
-        document.getElementById('metric-gen-tokens').innerText = `${totalTokensGenerated} tokens`;
+        if (!laneSum) document.getElementById('metric-gen-tokens').innerText = `${totalTokensGenerated} tokens`;
         
         // Live Generation Average calculation
         if (timeToFirstToken > 0) {
@@ -3194,8 +3514,10 @@ async function submitPrompt() {
                     // via saveMetricsToAverages); a per-prompt estimate was
                     // clobbering it (a 4-token cache-hit prompt once painted it
                     // "2.1 t/s"). Per-prompt numbers live in the bubble timeline.
-                    document.getElementById('metric-prefill').innerText = `${livePrefillAvg} t/s`;
-                    document.getElementById('metric-prefill-tokens').innerText = `${promptTokensEst} tokens`;
+                    if (!laneSum) {   // queue lanes hold the sidebar meanwhile (see "Reset charts")
+                        document.getElementById('metric-prefill').innerText = `${livePrefillAvg} t/s`;
+                        document.getElementById('metric-prefill-tokens').innerText = `${promptTokensEst} tokens`;
+                    }
                 }
 
                 const lines = chunk.split('\n');
@@ -3252,9 +3574,11 @@ async function submitPrompt() {
 
                                 // Lock in exact numbers
                                 showPrefillIdle();   // done reading (the exact rate stays in the bubble's timeline)
-                                document.getElementById('metric-prefill-tokens').innerText = `${data.usage.prompt_tokens} tokens`;
-                                document.getElementById('metric-gen').innerText = `${sessionData.genTps} t/s`;
-                                document.getElementById('metric-gen-tokens').innerText = `${data.usage.completion_tokens} tokens`;
+                                if (!laneSum) {   // queue lanes hold the sidebar meanwhile (see "Reset charts")
+                                    document.getElementById('metric-prefill-tokens').innerText = `${data.usage.prompt_tokens} tokens`;
+                                    document.getElementById('metric-gen').innerText = `${sessionData.genTps} t/s`;
+                                    document.getElementById('metric-gen-tokens').innerText = `${data.usage.completion_tokens} tokens`;
+                                }
 
                                 // Running averages are now updated from the server's
                                 // client-agnostic COMPLETION broadcast (see the SSE
@@ -5281,7 +5605,8 @@ function renderLaneExpandDetails(det, row) {
     const esc = v => v != null && v !== '' ? escapeHtml(String(v)) : '--';
     const tps = (v, p) => v != null ? `${Number(v).toFixed(p)} t/s` : '--';
     const ms = (v) => (v != null ? fmtDuration(Number(v) / 1000) : '--');
-    const ctx = d.cacheTokens != null && row.promptTokens != null ? d.cacheTokens + row.promptTokens + (row.genTokens || 0) : null;
+    const { cached, end: ctx } = requestDepth({ promptTokens: row.promptTokens, genTokens: row.genTokens, cacheTokens: d.cacheTokens,
+        depthEnd: d.depthEnd ?? row.depthEnd });
     det.innerHTML = `
     <div class="bg-gray-900 border border-gray-700 rounded-xl p-4 text-xs space-y-3">
         <h3 class="text-sm font-bold text-white mb-2">Request Details</h3>
@@ -5292,7 +5617,7 @@ function renderLaneExpandDetails(det, row) {
             <span class="text-gray-500">run id</span><span class="text-gray-200 break-all">${esc(row.runId)}</span>
             <span class="text-gray-500">timestamp</span><span class="text-gray-200">${row.timestamp ? new Date(row.timestamp).toLocaleString() : '--'}</span>
             <span class="text-gray-500">wall time</span><span class="text-gray-200">${fmtDuration(row.wallTime)}</span>
-            <span class="text-gray-500">prompt</span><span class="text-gray-200">${row.promptTokens != null ? `${row.promptTokens.toLocaleString()} new` : '--'}${d.cacheTokens != null ? ` + ${d.cacheTokens.toLocaleString()} cached` : ''}</span>
+            <span class="text-gray-500">prompt</span><span class="text-gray-200">${row.promptTokens != null ? `${row.promptTokens.toLocaleString()} new` : '--'}${cached != null ? ` + ${cached.toLocaleString()} cached` : ''}</span>
             <span class="text-gray-500">read</span><span class="text-gray-200">${ms(d.promptMs)} @ ${tps(row.promptTps, 0)}</span>
             <span class="text-gray-500">generated</span><span class="text-gray-200">${row.genTokens != null ? row.genTokens.toLocaleString() : '--'} tokens</span>
             <span class="text-gray-500">answer</span><span class="text-gray-200">${ms(d.genMs)} @ ${tps(row.genTps, 1)}</span>
@@ -6511,19 +6836,40 @@ const SESSION_HISTORY_CAP = 500;
 // counts behind each t/s point -- a rate alone doesn't say whether it came from
 // a 200-token turn or a 100k one, which is exactly what you need to interpret
 // a slow point.
+// A request's context depth (2026-11-24). promptTokens counts only the NEW tokens a request prefilled, so new + generated
+// is the size of the turn, not the context it ran at: request 334637 (19 new + 401 generated on a 147,365-token cached
+// prefix) showed "context at end: 420 tok" where the slot held 147,785. `end` = the recorded depth (requests.depth_end,
+// llama's "stop processing: n_tokens"), else cached + new + generated when the cached prefix is known (a lane's cache_n),
+// else null -- never new + generated alone. `cached` = the engine's cache_n, else the recorded depth_start, else
+// end - new - generated (lib/db.js's depth_start rule).
+function requestDepth(p) {
+    const num = (v) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+    if (!p) return { cached: null, end: null };
+    const prompt = num(p.promptTokens), gen = num(p.genTokens) || 0;
+    let cached = num(p.cacheTokens) ?? num(p.depthStart);
+    let end = num(p.depthEnd);
+    if (end == null && cached != null && prompt != null) end = cached + prompt + gen;
+    if (cached == null && end != null && prompt != null) cached = Math.max(0, end - prompt - gen);
+    return { cached, end };
+}
+// The t/s charts' tooltip lines for one request (Monitor's createTpsChart and History's chart):
+//   prefilled: 19 new tok (147,365 cached) | generated: 401 tok | context at end: 147,785 tok
+// "prefilled: N tok" and "context at end: --" when the cached prefix / depth is not known (benchmarks.csv rows).
+function requestTokenLines(p) {
+    if (!p) return [];
+    const n = (v) => Number(v).toLocaleString();
+    const { cached, end } = requestDepth(p);
+    const out = [];
+    if (p.promptTokens != null) out.push(`prefilled: ${n(p.promptTokens)}${cached != null ? ` new tok (${n(cached)} cached)` : ' tok'}`);
+    if (p.genTokens != null) out.push(`generated: ${n(p.genTokens)} tok`);
+    out.push(`context at end: ${end != null ? `${n(end)} tok` : '--'}`);
+    return out;
+}
 function createTpsChart(canvas, linearX, pointsFor) {
     const tokenLines = (items) => {
         const src = typeof pointsFor === 'function' ? pointsFor() : null;
         const i = items && items.length ? items[0].dataIndex : -1;
-        const p = src && i >= 0 ? src[i] : null;
-        if (!p) return [];
-        const out = [];
-        const n = (v) => Number(v).toLocaleString();
-        if (p.promptTokens != null) out.push(`prefilled: ${n(p.promptTokens)} tok`);
-        if (p.genTokens != null) out.push(`generated: ${n(p.genTokens)} tok`);
-        const ctx = (Number(p.promptTokens) || 0) + (Number(p.genTokens) || 0);
-        if (ctx > 0) out.push(`context at end: ${n(ctx)} tok`);
-        return out;
+        return requestTokenLines(src && i >= 0 ? src[i] : null);
     };
     return new Chart(canvas.getContext('2d'), {
         type: 'line',
@@ -6748,7 +7094,8 @@ function requestRowHtml(r, i, clickVarName, scales, extraClass = '', extraAttrs 
 }
 function renderMonitorTable() {
     let rows = monitorRequestRows;
-    if (liveMonitorRow && !monitorServersKey) {   // with queue servers up, their cards show what is in flight
+    // with only queue servers up, their cards show what is in flight; the row stays while this dashboard's own server has a card (2026-11-02)
+    if (liveMonitorRow && (!monitorServersKey || monitorServersKey.split('|').includes('lldash'))) {
         rows = [...monitorRequestRows, { ...liveMonitorRow, timestamp: liveMonitorRow.startedAt, wallTime: (Date.now() - liveMonitorRow.startedAt) / 1000 }];
     }
     renderRequestTable(rows, 'monitor-requests-body', 'monitor-requests-empty', '__monitorRowsForClick');
@@ -6826,7 +7173,9 @@ function recordSessionTick(wrapper, stats) {
         if (sessionTickSamples.length > SESSION_OMNI_CAP) sessionTickSamples.splice(0, sessionTickSamples.length - SESSION_OMNI_CAP);
     }
     if (isMonitorModeActive) {
-        renderMonitorServers(lanes);
+        // The server cards are drawn from the lanes answer the sidebar reads (applyLanesLive, 2026-10-29); this tick
+        // draws them only while no lanes answer has arrived for 8 s.
+        if (!lanesAnswerFresh()) renderMonitorServers(lanes);
         if (Date.now() - monitorStackDrawnAt > 2000) renderMonitorChart();
     }
 }
@@ -6839,6 +7188,10 @@ function renderSessionOmniPreview() {
 
 // One card per server running now (a queue lane = one model server on its own card): what it is, which task it is
 // on, and what it is doing this second. With no lane busy the original single "Live Request" card shows instead.
+// Its rates are laneShown(l) -- the very numbers the sidebar's lane rows print and its cards sum (2026-10-29) -- and it is
+// drawn from the lanes answer the sidebar reads (applyLanesLive -> monitorLanes); the telemetry tick only stands in while
+// that answer is stale (lanesAnswerFresh).
+function lanesAnswerFresh() { const L = window.__lanesLive; return !!(L && Date.now() - L.at < 8000); }
 let monitorServersKey = '';
 function renderMonitorServers(lanes) {
     const box = document.getElementById('monitor-servers');
@@ -6874,26 +7227,27 @@ function renderMonitorServers(lanes) {
         if (!el) return;
         const f = (n) => el.querySelector(`[data-f="${n}"]`);
         const [text, cls] = chip[l.phase] || chip.idle;
+        const shown = laneShown(l);   // the numbers the sidebar sums (2026-10-29)
         // "RX 7900 XTX #2 Strata": cut the card's name if it must be cut, never the "#2" (TV.labelHtml)
         const laneLabel = l.label || l.lane;
         if (f('label').dataset.text !== laneLabel) { f('label').dataset.text = laneLabel; f('label').innerHTML = TV.labelHtml(laneLabel, escapeHtml); }
-        f('label').title = `queue lane ${l.lane}`;
+        f('label').title = l.own ? `launched from this dashboard${l.enginePort ? ` (port ${l.enginePort})` : ''}` : `queue lane ${l.lane}`;
         f('phase').textContent = text;
         f('phase').className = `text-[10px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap ${cls}`;
         f('item').textContent = l.item || l.model || '';
         f('item').title = l.item || '';
-        f('task').textContent = l.task ? `${l.task}${l.index != null && l.total ? `  (${l.index} of ${l.total})` : ''}` : 'no task running';
+        f('task').textContent = l.task ? `${l.task}${l.index != null && l.total ? `  (${l.index} of ${l.total})` : ''}` : (l.own ? 'launched from this dashboard' : 'no task running');
         const bar = f('bar');
         if (l.phase === 'prefill') {
             const pct = l.progress != null ? Math.round(l.progress * 100) : null;
             bar.style.width = `${pct ?? 100}%`; bar.style.background = 'linear-gradient(to right, #eab308, #fbbf24)'; bar.style.opacity = pct == null ? '0.35' : '1';
             f('what').textContent = pct != null ? `Reading the prompt · ${pct}%` : 'Reading the prompt';
-            f('rate').textContent = l.prefill > 0 ? `${Number(l.prefill).toFixed(0)} t/s` : '';
+            f('rate').textContent = shown.prefill != null ? `${Number(shown.prefill).toFixed(0)} t/s` : '';
             f('rate').className = 'font-mono text-yellow-400';
         } else if (l.phase === 'gen') {
             bar.style.width = '100%'; bar.style.background = '#22c55e'; bar.style.opacity = '0.5';
             f('what').textContent = 'Generating';
-            f('rate').textContent = `${Number(l.gen || 0).toFixed(1)} t/s`;
+            f('rate').textContent = `${Number(shown.gen || 0).toFixed(1)} t/s`;
             f('rate').className = 'font-mono text-green-400';
         } else {
             bar.style.width = '0%';
@@ -6908,7 +7262,8 @@ function renderMonitorServers(lanes) {
 function handleLaneCompletion(p) {
     if (!p || p.side) return;
     liveMonitorRow = null;   // the single-server path's in-flight row never gets its own COMPLETION for a queue server
-    monitorDataPoints.push({ time: p.timestamp || Date.now(), promptTps: p.promptTps, genTps: p.genTps, promptTokens: p.promptTokens, genTokens: p.genTokens });
+    monitorDataPoints.push({ time: p.timestamp || Date.now(), promptTps: p.promptTps, genTps: p.genTps, promptTokens: p.promptTokens, genTokens: p.genTokens,
+        cacheTokens: p.detail?.cacheTokens ?? null });
     if (monitorDataPoints.length > SESSION_HISTORY_CAP) monitorDataPoints.shift();
     monitorRequestRows.push({
         // runId (2026-10-22): the key its sample series is kept under (GET /api/logs/samples, lib/reqsamples.js)
@@ -6983,7 +7338,7 @@ function handleMonitorCompletion(payload) {
     if (abLiveC && abLiveC.textContent) abLiveC.textContent = `last: ${payload.genTokens ?? '?'} tok gen @ ${payload.genTps != null ? Number(payload.genTps).toFixed(1) : '?'} t/s${payload.draftAcceptRate != null ? `, draft acc ${(payload.draftAcceptRate * 100).toFixed(0)}%` : ''}`;
     updateLiveRequestCard('idle', {});
     monitorDataPoints.push({ time: payload.timestamp || Date.now(), promptTps: payload.promptTps, genTps: payload.genTps,
-        promptTokens: payload.promptTokens, genTokens: payload.genTokens });
+        promptTokens: payload.promptTokens, genTokens: payload.genTokens, depthEnd: payload.depthEnd ?? null });
     if (monitorDataPoints.length > SESSION_HISTORY_CAP) monitorDataPoints.shift();
     monitorRequestRows.push({
         timestamp: payload.timestamp, model: payload.model, runId: payload.runId,
@@ -7065,6 +7420,9 @@ let histFetchSeq = 0, histSettleTimer = null, histBucketMs = null;
 // the mouse is over (wins while it lasts). Runs are {from, to} ms; requests {t, p, g} straight from
 // the table row -- NOT looked up among the plotted points, which are downsampled and may not hold it.
 let histPinnedRun = null, histHoverRun = null, histHoverReq = null;
+// Chart -> table link (2026-11-24): the pointer type last seen on the chart (the tooltip's hint and the tap rule), the
+// point a first touch tap armed (HistWindow.pointTapAction), the table-row index for point lookups, the row last shown.
+let histPointerType = 'mouse', histPickArmed = null, historyRowIndexCache = { rows: null, index: null }, histPickedTr = null;
 // 2000 per fetch = ~1540 in the visible window: fetchRange adds 15% each side and the budget covers it.
 const HIST_MAX_POINTS = 2000, HIST_SETTLE_MS = 250;
 
@@ -7075,6 +7433,7 @@ function initHistoryChart() {
     historyTpsChart = createHistoryTpsChart(canvas);
     window.historyTpsChart = historyTpsChart;
     historyPanZoom(historyTpsChart);
+    initHistoryPointPick(historyTpsChart);   // after historyPanZoom: its capture-phase click guard (a drag is not a pick) runs first
     document.getElementById('history-win-24h')?.addEventListener('click', () => {
         if (!histExtent) return;
         setHistoryWindow({ from: histExtent.last - 24 * 3600 * 1000, to: histExtent.last }, true);
@@ -7101,7 +7460,6 @@ function initHistoryChart() {
 // order (y null where a series is missing), so the tooltip's dataIndex finds the right request.
 function createHistoryTpsChart(canvas) {
     const pointAt = (items) => (items && items.length ? historyDataPoints[items[0].dataIndex] : null);
-    const n = (v) => Number(v).toLocaleString();
     return new Chart(canvas.getContext('2d'), {
         type: 'line',
         data: {
@@ -7121,16 +7479,11 @@ function createHistoryTpsChart(canvas) {
                 tooltip: { callbacks: {
                     title: (items) => { const p = pointAt(items); return p ? new Date(p.time).toLocaleString() : ''; },
                     beforeBody: (items) => { const p = pointAt(items); return p && p.model ? [ModelName.modelName(p.model)] : []; },
-                    afterBody: (items) => {
-                        const p = pointAt(items); if (!p) return [];
-                        const out = [];
-                        if (p.promptTokens != null) out.push(`prefilled: ${n(p.promptTokens)} tok`);
-                        if (p.genTokens != null) out.push(`generated: ${n(p.genTokens)} tok`);
-                        const ctx = (Number(p.promptTokens) || 0) + (Number(p.genTokens) || 0);
-                        if (ctx > 0) out.push(`context at end: ${n(ctx)} tok`);
-                        return out;
-                    },
-                } }
+                    afterBody: (items) => requestTokenLines(pointAt(items)),
+                    // the chart -> table link (2026-11-24): what a click / second tap on this point does
+                    footer: (items) => { const p = pointAt(items); return p ? HistWindow.pickHint(histPointerType, historyRowIndexFor(p) >= 0) : ''; },
+                },
+                footerColor: '#959cab', footerFont: { size: 10, weight: 'normal' } }
             },
             scales: {
                 x: { type: 'linear', ticks: { color: '#747b8c', maxTicksLimit: 8, maxRotation: 0,
@@ -7328,6 +7681,78 @@ function initHistoryTableLink() {
         }
     });
 }
+// Chart -> table link (2026-11-24, Kyle: "Would be nice if tooltip would also give a link to scroll down to the
+// corresponding entry below."). A Chart.js tooltip is drawn on the canvas and cannot hold a link, so the POINT is the
+// link: a mouse click on it, or on touch a second tap (the first shows the tooltip; HistWindow.pointTapAction), shows
+// that request in Recent Requests -- its run opened, the row scrolled to the middle and marked. The tooltip's last line
+// says so (HistWindow.pickHint). A request the table has not loaded (it pages the newest runs; "Load N older runs"
+// goes further back, and requests newer than its last load are not in it) is NOT paged in: its details open directly
+// in the same modal a row click opens, fetched by id from /api/logs/request.
+function initHistoryPointPick(chart) {
+    const cv = chart && chart.canvas;
+    if (!cv || cv.__histPick) return;
+    cv.__histPick = true;
+    const note = (e) => { histPointerType = e.pointerType || 'mouse'; };
+    cv.addEventListener('pointerdown', note);
+    cv.addEventListener('pointermove', note);
+    cv.addEventListener('click', (e) => {
+        if (!historyTpsChart) return;
+        let els = [];
+        try { els = historyTpsChart.getElementsAtEventForMode(e, 'index', { intersect: false, axis: 'x' }, false) || []; } catch { els = []; }
+        const p = els.length ? historyDataPoints[els[0].index] : null;
+        const r = HistWindow.pointTapAction(histPickArmed, HistWindow.pointKey(p), histPointerType, Date.now());
+        histPickArmed = r.armed;
+        if (r.action === 'jump') showHistoryPointInList(p);
+    });
+}
+/** Index into historyRequestRows of a chart point's row, or -1 (HistWindow.rowIndexForPoint, over a cached key index). */
+function historyRowIndexFor(p) {
+    if (historyRowIndexCache.rows !== historyRequestRows) historyRowIndexCache = { rows: historyRequestRows, index: HistWindow.rowIndex(historyRequestRows) };
+    return HistWindow.rowIndexForPoint(p, historyRequestRows, historyRowIndexCache.index);
+}
+async function showHistoryPointInList(p) {
+    const i = historyRowIndexFor(p);
+    if (i >= 0 && revealHistoryRow(historyRequestRows[i])) return 'row';
+    return openHistoryPointDetails(p);
+}
+/** Show a loaded row: widen the shown window to it if needed (already fetched, so no request), open its run, scroll
+ *  it to the middle and mark it. False when it cannot be drawn. */
+function revealHistoryRow(row) {
+    const i = historyRequestRows.indexOf(row);
+    if (i < 0) return false;
+    historyDisplayLimit = Math.max(historyDisplayLimit, historyRequestRows.length - i);
+    const run = groupHistorySessions(historyRequestRows.slice(-historyDisplayLimit)).find((s) => s.rows.includes(row));
+    if (run && !historySessionOpen.has(run.id)) { historySessionOpen.add(run.id); persistHistorySessionOpen(); }
+    renderHistoryTable();
+    const hidx = (window.__historyRowsForClick || []).indexOf(row);
+    const tr = hidx >= 0 ? document.querySelector(`#history-requests-body tr[data-hidx="${hidx}"]`) : null;
+    if (!tr) return false;
+    if (histPickedTr && histPickedTr !== tr) { histPickedTr.style.backgroundColor = ''; histPickedTr.style.boxShadow = ''; }
+    histPickedTr = tr;
+    // inline styles: vendor/tailwind.css is prebuilt. A strong flash that settles to a left bar until the next pick.
+    tr.style.transition = 'background-color 1.5s ease';
+    tr.style.backgroundColor = 'rgba(251,191,36,0.28)';
+    tr.style.boxShadow = 'inset 3px 0 0 rgba(251,191,36,0.95)';
+    setTimeout(() => { if (histPickedTr === tr) tr.style.backgroundColor = 'rgba(251,191,36,0.08)'; }, 2500);
+    try { tr.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch { tr.scrollIntoView(); }
+    return true;
+}
+/** A point whose row is not loaded: its details in the request modal, or a status line saying why not. */
+async function openHistoryPointDetails(p) {
+    const q = p && p.dbId != null ? `db=${encodeURIComponent(p.dbId)}` : (p && p.runId ? `run=${encodeURIComponent(p.runId)}` : null);
+    let row = null;
+    if (q) {
+        try { const res = await fetch(`/api/logs/request?${q}`); if (res.ok) row = (await res.json()).row || null; } catch { row = null; }
+    }
+    const when = p && Number.isFinite(p.time) ? new Date(p.time).toLocaleString() : 'that request';
+    if (row) {
+        updateHistoryChartStatus(`${when}: not in the list below (it holds the newest runs) -- showing its details`);
+        expandMonitorRequestChart(row.runId, null, csvRowToHistoryRow(row));
+        return 'details';
+    }
+    updateHistoryChartStatus(`${when}: not in the list below yet -- "Load ${HISTORY_RUNS_MORE} older runs" under it reaches further back`);
+    return 'none';
+}
 function applyHistoryWindowToScale() {
     if (!historyTpsChart || !histWin) return;
     historyTpsChart.options.scales.x.min = histWin.from;
@@ -7389,6 +7814,7 @@ async function fetchHistoryWindow() {
         }
         const models = data.models || [];
         historyDataPoints = (data.points || []).map(p => ({ time: p.t, promptTps: p.p, genTps: p.g, promptTokens: p.pt, genTokens: p.gt,
+            depthStart: p.ds ?? null, depthEnd: p.de ?? null, dbId: p.i ?? null, runId: p.r ?? null,
             model: p.m != null ? models[p.m] : null }));
         histLoaded = { from: data.from, to: data.to, downsampled: !!data.downsampled };
         histBucketMs = data.bucketMs || null;
@@ -7701,7 +8127,7 @@ function updateHistoryLoadStatus() {
 
 function csvRowToHistoryRow(r) {
     return {
-        timestamp: r.timestamp, model: r.model, runId: r.runId,
+        timestamp: r.timestamp, model: r.model, runId: r.runId, dbId: r.dbId ?? null,
         promptTokens: r.promptTokens, promptTps: r.promptTps,
         genTokens: r.genTokens, genTps: r.genTps, wallTime: r.wallTime,
         draftAcceptRate: r.draftAcceptRate ?? null,
@@ -7875,7 +8301,7 @@ function showMonitorTab() {
     initSessionOmniChart();
     renderMonitorChart();
     renderMonitorTable();
-    renderMonitorServers((sessionTickSamples[sessionTickSamples.length - 1] || {}).lanes || []);
+    renderMonitorServers(lanesAnswerFresh() ? monitorLanes(window.__lanesLive) : ((sessionTickSamples[sessionTickSamples.length - 1] || {}).lanes || []));
     renderSessionOmniPreview();
     startSessionOmniRefresh();
 }

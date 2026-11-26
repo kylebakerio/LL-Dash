@@ -16,6 +16,10 @@
 //   #bench/codebench/live/<battery>                      Live following that battery (the lane switcher)
 //   #bench/codebench/live/<battery>/<task>               Live showing a finished task
 //   #results  #results/<key>[/<tab>]  #results/task/<id>  Results overview, a model's page (speed is the default tab), a task's page
+//   #results/leaderboard                                 the Leaderboard (2026-11-22 as the "curated board"; renamed 11-23):
+//                                                        one row per model, one config each; #results/curated still opens it
+//   #results/solve-map                                   the Results overview (the Solve map), spelled out: the public site's
+//                                                        Results opens on the Leaderboard (11-23), so the overview needs a name
 //   #results/compare/<a>/<b>[/<c>...]                    two Solve map rows head to head (2026-10-11), or more side by side
 //                                                        (2026-10-20); each id is a model's key (its pooled row) or a config
 //                                                        group's key (one config's row), its own "/" encoded
@@ -64,6 +68,11 @@
             // #results/task/<id> is a task page; any other #results/<key> is a model (a key's own "/" is encoded,
             // and an old link with it unencoded still reads as one key). #models/... reads the same.
             if (seg[1] === 'task' && seg[2]) return { tab: 'models', task: dec(seg.slice(2).join('/')) };
+            // #results/curated: the curated board (2026-11-22, Kyle: one row per model + quant, preliminary composites until
+            // official runs supersede them; ui/shared/curated.js). No model key is "curated" (keys are local:... / cloud:...).
+            if ((seg[1] === 'curated' || seg[1] === 'leaderboard') && seg.slice(2).every((x) => x === '')) return { tab: 'models', curated: true };
+            // #results/solve-map: the overview by name (2026-11-23: the public Results opens on the Leaderboard)
+            if (seg[1] === 'solve-map' && seg.slice(2).every((x) => x === '')) return { tab: 'models' };
             // #results/compare/<a>/<b>[/<c>...]: two ids or more, one per segment (each one's own "/" is encoded, as format()
             // writes it); anything less is a model key. Since 2026-10-20 (any number of rows) a further segment is a further
             // row: a hand-typed second id with its "/" unencoded no longer reads as one id. Empty segments are skipped.
@@ -91,6 +100,7 @@
             return h;
         }
         if (r.tab === 'models') {
+            if (r.curated) return RESULTS + '/leaderboard';   // renamed 11-23 (Kyle: "don't call them curated leaderboards"); old links still parse
             if (r.task) return RESULTS + '/task/' + enc(r.task);
             if (Array.isArray(r.compare) && r.compare.filter(Boolean).length >= 2) return RESULTS + '/compare/' + r.compare.filter(Boolean).map(enc).join('/');
             if (!r.model) return RESULTS;

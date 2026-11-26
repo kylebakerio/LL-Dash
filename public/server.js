@@ -74,7 +74,7 @@ const STATIC = new Map([
     ['/vendor/fonts.css', path.join(DASH, 'vendor', 'fonts.css')],
     ['/vendor/chart.js', path.join(DASH, 'vendor', 'chart.js')],
     ['/vendor/marked.min.js', path.join(DASH, 'vendor', 'marked.min.js')],
-    ...['ui/shared/theme.js', 'ui/shared/modelname.js', 'ui/shared/ctxlabel.js', 'ui/shared/poll.js', 'ui/shared/leaderboard.js', 'ui/shared/todos.js', 'ui/shared/loadbar.js', 'ui/benchmarks/util.js', 'ui/benchmarks/transcript.js',
+    ...['ui/shared/theme.js', 'ui/shared/modelname.js', 'ui/shared/ctxlabel.js', 'ui/shared/poll.js', 'ui/shared/leaderboard.js', 'ui/shared/curated.js', 'ui/shared/todos.js', 'ui/shared/loadbar.js', 'ui/benchmarks/util.js', 'ui/benchmarks/transcript.js',
         'ui/models/index.js', 'ui/models/charts.js', 'ui/models/detail.js', 'ui/models/task.js', 'ui/models/prefill.js']
         .map((p) => ['/' + p, path.join(DASH, p)]),
     // the KBIO icons (2026-10-22; the set and make.py are in experiment-1/favicon-kbio/): at the root, where browsers
@@ -174,6 +174,27 @@ const stats = cached(180000, async () => {
     });
 });
 
+// The home page's shortlist and cost panel (2026-11-19, Kyle: "a shortlist-summary of our results on the lab homepage"
+// and what the tests "would have cost" on rented GPUs): lib/homesummary.mjs over the public catalog (the Results page's
+// own strength fit, cut to local models; decode speed on the agent runs' requests) and lib/labcost.js over the queue's
+// finished items and the runs (read-only handle). A failure in either half leaves that half null, never the page.
+const home = cached(180000, async () => {
+    const cat = JSON.parse(await catalog());
+    let shortlist = { strongest: [], fastest: [] }, cost = null;
+    try {
+        const H = await import(require('url').pathToFileURL(path.join(DASH, 'lib', 'homesummary.mjs')).href);
+        let notes = [];
+        try { notes = JSON.parse(fs.readFileSync(path.join(__dirname, 'home-notes.json'), 'utf8')).notes || []; } catch { notes = []; }
+        shortlist = H.homeShortlist(cat, { notes });
+    } catch (e) { console.warn('[public] home shortlist:', e.message); }
+    try {
+        const db = require(path.join(DASH, 'lib', 'db')).open();
+        const L = require(path.join(DASH, 'lib', 'labcost'));
+        if (db) { const { items, runs } = L.readInputs(db); cost = L.summarize(items, runs, L.loadConfig()); }
+    } catch (e) { console.warn('[public] lab cost:', e.message); }
+    return JSON.stringify(sanitizePayload({ ...shortlist, generatedAt: cat.generatedAt || null, cost }));
+});
+
 // Live lanes: read the dashboard's snapshot; touching the want-marker tells the dashboard someone is watching.
 // Each running battery is copied field by field (publicdata.liveRunning): its label, runner, current task name and
 // progress, and from the snapshot's `items` the question its queue item answers and the passed / failed / excluded /
@@ -257,6 +278,7 @@ async function handle(req, res) {
     }
     if (p === '/api/live') return json(res, await liveSnapshot(), 2);
     if (p === '/api/stats') return json(res, await stats(), 120);
+    if (p === '/api/home') return json(res, await home(), 120);
     if (p === '/api/posts') return json(res, JSON.stringify(await posts.index()), 60);
 
     // Versioned assets (2026-10-03, Kyle: "you didn't deploy it to the public site"): Cloudflare rewrites our

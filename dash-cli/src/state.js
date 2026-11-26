@@ -65,8 +65,13 @@ export function createAppStore() {
     // Monitor and Launch treat as "label nothing from it".
     topology: null,
     // Benchmark-queue lanes with an item running, from the telemetry answer
-    // ([{ lane, label, gpu, model, phase, gen, prefill, index, total }]).
+    // ([{ lane, label, gpu, model, phase, gen, prefill, shown, index, total }]).
     lanes: [],
+    // The sum of those lanes as the web sidebar shows it (the telemetry answer's
+    // `totals`, server4.js / lib/lanetps.js totalsOf: { busy, servers, gen,
+    // prefill, prefilling }), else null (a server from before 2026-10-29).
+    // While `busy`, Monitor's TOKENS rows print it (format.js tokensView).
+    totals: null,
     netMbps: 0,
     buffers: {
       // GPU histories keyed by panel key (format.js telemetryPanels):
@@ -83,6 +88,13 @@ export function createAppStore() {
   const seenRunIds = new Set();
   const lastNet = { bytes: null, ts: null };
   const lastLivePush = { promptTps: 0, genTps: 0 };
+  // Queue lanes busy (the server's word, `totals.busy`): the TOKENS rows and
+  // their sparklines are the lanes' sum, as the web sidebar's cards are
+  // (2026-10-29, Kyle: the sidebar and Monitor "should 'just match'"). The
+  // single-server lines still fill `live` (the chat's stats line reads it);
+  // they stop feeding the sparklines meanwhile, as script.js's handlers stand
+  // down while laneSum holds the cards.
+  const lanesHold = () => !!(store.getState().totals && store.getState().totals.busy);
 
   function noteCompletion(row) {
     if (row.runId) {
@@ -157,7 +169,7 @@ export function createAppStore() {
           live: { ...st.live, promptTps: Number.isFinite(tps) ? tps : st.live.promptTps, active: true },
         }));
         const now = Date.now();
-        if (Number.isFinite(tps) && now - lastLivePush.promptTps > LIVE_PUSH_MIN_GAP_MS) {
+        if (Number.isFinite(tps) && !lanesHold() && now - lastLivePush.promptTps > LIVE_PUSH_MIN_GAP_MS) {
           lastLivePush.promptTps = now;
           store.setState((st) => ({ buffers: { ...st.buffers, promptTps: pushRing(st.buffers.promptTps, tps) } }));
         }
@@ -174,7 +186,7 @@ export function createAppStore() {
           },
         }));
         const now = Date.now();
-        if (Number.isFinite(avg) && now - lastLivePush.genTps > LIVE_PUSH_MIN_GAP_MS) {
+        if (Number.isFinite(avg) && !lanesHold() && now - lastLivePush.genTps > LIVE_PUSH_MIN_GAP_MS) {
           lastLivePush.genTps = now;
           store.setState((st) => ({ buffers: { ...st.buffers, genTps: pushRing(st.buffers.genTps, avg) } }));
         }
@@ -220,8 +232,22 @@ export function createAppStore() {
       if (JSON.stringify(topology) !== JSON.stringify(store.getState().topology)) store.setState({ topology });
     },
 
-    onTelemetry({ t, stats, lanes }) {
+    onTelemetry({ t, stats, lanes, totals }) {
       if (Array.isArray(lanes)) store.setState({ lanes: lanes.filter((l) => l && typeof l === 'object') });
+      const tot = totals && typeof totals === 'object' ? totals : null;
+      store.setState({ totals: tot });
+      if (tot && tot.busy) {
+        // one point per telemetry answer: the lanes' sum (prefill only while some lane reads a prompt)
+        const gen = Number(tot.gen);
+        const pre = tot.prefill != null ? Number(tot.prefill) : NaN;
+        store.setState((st) => ({
+          buffers: {
+            ...st.buffers,
+            genTps: Number.isFinite(gen) ? pushRing(st.buffers.genTps, gen) : st.buffers.genTps,
+            promptTps: Number.isFinite(pre) ? pushRing(st.buffers.promptTps, pre) : st.buffers.promptTps,
+          },
+        }));
+      }
       if (!stats || (!stats.master && !Array.isArray(stats.gpus))) return;
       const now = t || Date.now();
 

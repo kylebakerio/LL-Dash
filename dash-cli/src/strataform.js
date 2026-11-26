@@ -41,6 +41,9 @@ export const STRATA_FIELDS = [
   ['temp', 'Temp', 'float'],
   ['topK', 'Top-k', 'num'],
   ['topP', 'Top-p', 'float'],
+  // 2026-11-21 (lib/projection.js): the refusal-direction control vector of dashboard.config.json `projection`; blank = as
+  // the base file has it. Not a speed setting: a run with it is its own row ("projection on").
+  ['projection', 'Projection', 'choice', [['on', 'refusal-direction control vector (its own benchmark row)']]],
 ];
 
 // The override keys of a profile, in the server's names (lib/strata.js
@@ -67,6 +70,8 @@ export function strataDraft(cfg) {
     let v = k === 'temp' ? (c.temp ?? c.temperature) : c[k];
     if (k === 'gpu' && Array.isArray(v)) v = v.join(',');
     if (k === 'kv' && v === 'f16') v = 'fp16';
+    // the web saves the projection as true; the form's one choice is 'on' (off = blank)
+    if (k === 'projection') v = v === true || ['on', '1', 'true', 'yes'].includes(String(v ?? '').trim().toLowerCase()) ? 'on' : null;
     d[k] = blank(v) ? null : String(v);
   }
   return d;

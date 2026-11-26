@@ -1007,8 +1007,9 @@ test('bestConfigOf: only configs with real evidence compete; ladderPoints and st
 
 // 2026-10-21 (Kyle: "experiments with few results should have high variability and select rank based on the lowest bound
 // number ... should apply to every ordered quality sorting on the page"): strengthRank is the one order; the boards sort
-// the strength column by it (strengthMetric's `sort`), the ladder climbs by it, and a step that goes down is "surer".
-test('strengthRank: the one strength order -- boards, ladder rungs, and the words for a step down', async () => {
+// the strength column by it (strengthMetric's `sort`). THE LADDER IS NO LONGER ONE OF THEM (2026-11-01, Kyle: it
+// "should be sorted by quality and therefore should never go down and then up"): its rungs climb by the plotted y.
+test('strengthRank: the one strength order for the boards; the ladder climbs by the plotted point', async () => {
     const { strengthRank, strengthMetric, ladderSteps, ladderStepText, ladderPointOf } = await loadLeaderboardModule();
     assert.strictEqual(strengthRank(null), -1);
     assert.strictEqual(strengthRank({ rate: 0.5 }), -1, 'no range, no rank');
@@ -1018,22 +1019,38 @@ test('strengthRank: the one strength order -- boards, ladder rungs, and the word
     const q = { solved: 1, scored: 2 };
     assert.strictEqual(strengthMetric(thin, q).v, 0.568, 'the cell still prints the strength');
     assert.ok(strengthMetric(proven, q).sort > strengthMetric(thin, q).sort, 'and sorts by the low end: the proven row first');
-    // the ladder climbs by rank: the thin row (higher midpoint, lower low end) is the lower rung
+    // the boards rank the thin row below the proven one...
     const P = (key, a, x) => ({ key, label: key, y: a.rate, rank: strengthRank(a), lo: a.lo, hi: a.hi, x, n: 20,
         costTasks: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`t${i}`, x * 100])) });
+    // ...but the LADDER plots the midpoints, so its rungs climb by y: the thin row is the TOP rung and the
+    // rail never goes down and back up (2026-11-01; `rank` rides along on the point and changes nothing)
     const { rungs } = ladderSteps([P('proven', proven, 1.0), P('thin', thin, 1.2)], 'quality');
-    assert.deepStrictEqual(rungs.map((r) => r.key), ['thin', 'proven']);
+    assert.deepStrictEqual(rungs.map((r) => r.key), ['proven', 'thin']);
     const s = rungs[1].step;
-    assert.ok(s.pts < 0, 'the step up loses midpoint');
-    assert.strictEqual(s.perPt, null, 'and is never priced');
-    assert.match(ladderStepText(s, { order: 'quality' }).headline, /^surer, not higher: −2\.9% solve at /);
-    assert.match(ladderStepText(s, { order: 'quality', short: true }).headline, /^surer, −2\.9% solve$/);
-    // a point without `rank` (an older caller) climbs by y, as before
+    assert.ok(s.pts > 0 && Math.abs(s.pts - 2.9) < 1e-9, 'the plotted step gains midpoint (+2.9 pts)');
+    assert.ok(Math.abs(s.perPt - 20 / 2.9) < 1e-9, '20% more cost per +2.9 pts is priced per point');
     assert.deepStrictEqual(ladderSteps([{ ...P('a', proven, 1), rank: undefined }, { ...P('b', thin, 1), rank: undefined }], 'quality').rungs.map((r) => r.key), ['a', 'b']);
+    // the "surer, not higher" words stay (the chart and table keep rendering old-shaped steps); a
+    // quality-ordered ladderSteps call no longer produces one
+    const down = { pts: -2.9, mult: 0.9, speedup: 1 / 0.9, n: 12, indirect: false, reanchored: false, basis: 'direct',
+        vsIndex: 0, vsKey: 'x', vsLabel: 'x', free: false, noise: false, perPt: null, perHalving: null };
+    assert.match(ladderStepText(down, { order: 'quality' }).headline, /^surer, not higher: −2\.9% solve at /);
+    assert.match(ladderStepText(down, { order: 'quality', short: true }).headline, /^surer, −2\.9% solve$/);
     // ladderPointOf carries the rank and the row's own key/label (the Models page passes the Rows switch's)
     const qg = { key: 'g', m: { key: 'm', display: 'M' }, q: { scored: 70, tokensPerSolve: 900 }, tasks: {} };
     const pt = ladderPointOf(qg, proven, null, new Map(), { key: 'row', label: 'M · best config' });
-    assert.deepStrictEqual([pt.key, pt.label, pt.rank, pt.y, pt.x], ['row', 'M · best config', 0.49, 0.539, null]);
+    assert.deepStrictEqual([pt.key, pt.label, pt.rank, pt.y, pt.x], ['row', 'M · best config', 0.49 + 0.67 * 0.0000999, 0.539, null]);
+});
+
+// 2026-10-29 (Kyle: "when we have multiple config/models whose bottom number matches, shouldn't we sort them within that
+// score by their % tested next?"): the rank is the low end as printed (whole points), then coverage.
+test('strengthRank: same printed low end -> the more-tested row first; a whole point always wins', async () => {
+    const { strengthRank } = await loadLeaderboardModule();
+    const thinHigh = { lo: 0.4141, hi: 0.69, coverage: 0.17 }, wideLow = { lo: 0.4134, hi: 0.65, coverage: 0.66 };
+    assert.ok(strengthRank(wideLow) > strengthRank(thinHigh), 'both print 41: 66% tested sorts above 17%');
+    const nextPoint = { lo: 0.4151, hi: 0.68, coverage: 0.0 }, fullyTested = { lo: 0.4149, hi: 0.6, coverage: 1.0 };
+    assert.ok(strengthRank(nextPoint) > strengthRank(fullyTested), '42 beats 41 whatever the coverage');
+    assert.strictEqual(strengthRank({ lo: 0.42, hi: 0.6 }), 0.42, 'no coverage recorded: the printed low end');
 });
 
 // 2026-10-21 (Kyle: "the speedxquality chart should follow whatever is selected at the top, so that it matches"): the

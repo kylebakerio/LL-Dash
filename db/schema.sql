@@ -52,7 +52,23 @@ CREATE TABLE IF NOT EXISTS runs (
     anomalies_json   TEXT, server_busy_json TEXT,
     transcript_path  TEXT,
     indexed_at       TEXT,
-    tokens_cached    INTEGER               -- prompt tokens served from cache (Claude cache reads, llama-server cache.read); tokens_in = NEW prompt tokens (2026-09-30)
+    tokens_cached    INTEGER,              -- prompt tokens served from cache (Claude cache reads, llama-server cache.read); tokens_in = NEW prompt tokens (2026-09-30)
+    -- The GPU runtime the run's server loaded (2026-11-12, ROCm 10.1 next to 7.2.4): a factor to split speed / analysis by, in NO
+    -- row identity (Kyle: presume equivalence on quality). codebench tools/db-rebuild.py gpu_runtime_cols; same order as its
+    -- RUNTIME_COLS (it ALTERs them onto an older database in this order). source: recorded (server.gpu_runtime, read from the
+    -- server process's /proc maps) | inferred: <why> (older rows; tools/backfill-gpu-runtime.py) | unknown: <why>; NULL = cloud /
+    -- nothing to go on.
+    gpu_runtime      TEXT,                  -- 'rocm 7.2.4' | 'rocm 10.1.0' | 'cuda 12.0' | 'cuda' | 'vulkan' | 'rocm 7.2.4 + cuda' ...
+    rocm             TEXT,                  -- the ROCm version alone ('7.2.4', '10.1.0'); NULL when no ROCm
+    hipblaslt        TEXT,                  -- hipBLASLt version loaded ('1.2.2' = Strata table 100202, '1.4.1' = 100401); recorded rows only
+    gpu_runtime_source TEXT,
+    -- The kernel the run ran on (2026-11-20, the desktop moved from 7.1.1-76070101 to 7.2.15-76070215): assumed to make no
+    -- difference, kept to check retrospectively; in NO row identity. codebench tools/db-rebuild.py kernel_cols, after RUNTIME_COLS
+    -- in its KERNEL_COLS order. source: recorded (harness/run.py manifest) | boot-history (tools/backfill-kernel.py: the run's
+    -- start on each machine's wtmp boot records) | unknown: <why>.
+    kernel           TEXT,                  -- the harness machine's (the desktop: harness, proxy and agents run there)
+    server_kernel    TEXT,                  -- the model server's: the desktop for local lanes, the laptop for laptop lanes; NULL for cloud
+    kernel_source    TEXT
 );
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task);
 CREATE INDEX IF NOT EXISTS runs_battery ON runs(battery);

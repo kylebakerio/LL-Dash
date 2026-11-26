@@ -166,8 +166,86 @@
         return { kind: 'zoom', px: dy };
     }
 
+    // ---- Chart -> table link (2026-11-24, Kyle: "Would be nice if tooltip would also give a link to scroll down to the
+    // corresponding entry below.") A Chart.js tooltip is drawn on the canvas and cannot hold a link, so clicking the
+    // point (a mouse) or tapping it a second time (touch: the first tap shows the tooltip) shows that request's row in
+    // Recent Requests. The chart's points come from /api/logs/range, the table's rows from /api/logs/recent: the keys
+    // below are what both carry for one request.
+    //   db:<id>   a bench.sqlite-only request: point `dbId` (range `i`), row `dbId` (or a "db:<id>" runId)
+    //   run:<id>  a benchmarks.csv request: point `runId` (range `r`) = the row's runId (the CSV run_id)
+    //   at:<ms>|<prompt tok>|<gen tok>  fallback when neither side has an id (a server from before the keys): the
+    //             completion time (DB stamps are whole seconds) plus both token counts; used only when unique.
+
+    const numKey = (v) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+    function tupleKey(t, promptTokens, genTokens) {
+        return Number.isFinite(t) ? `at:${t}|${numKey(promptTokens)}|${numKey(genTokens)}` : null;
+    }
+    /** A chart point's keys, strongest first. */
+    function pointKeys(p) {
+        if (!p) return [];
+        const out = [];
+        if (numKey(p.dbId) != null) out.push(`db:${numKey(p.dbId)}`);
+        if (p.runId) out.push(`run:${p.runId}`);
+        const at = tupleKey(Number(p.time ?? p.t), p.promptTokens, p.genTokens);
+        if (at) out.push(at);
+        return out;
+    }
+    /** A table row's keys. */
+    function rowKeys(r) {
+        if (!r) return [];
+        const out = [];
+        const db = numKey(r.dbId) ?? (/^db:(\d+)$/.exec(String(r.runId || '')) || [])[1];
+        if (db != null) out.push(`db:${Number(db)}`);
+        if (r.runId) out.push(`run:${r.runId}`);
+        const at = tupleKey(r.timestamp ? Date.parse(r.timestamp) : NaN, r.promptTokens, r.genTokens);
+        if (at) out.push(at);
+        return out;
+    }
+    /** key -> row index over the table's rows; a key two rows share maps to -1 (ambiguous: never guessed). */
+    function rowIndex(rows) {
+        const m = new Map();
+        (rows || []).forEach((r, i) => {
+            for (const k of rowKeys(r)) m.set(k, m.has(k) && m.get(k) !== i ? -1 : i);
+        });
+        return m;
+    }
+    /** Index (into `rows`) of the table row for a chart point, or -1 when it is not loaded (or only ambiguously).
+     *  `index` = rowIndex(rows), passed when the caller keeps one. An id key decides on its own: a point with an id
+     *  whose row is not loaded is not matched by the weaker time + tokens key to some other request. */
+    function rowIndexForPoint(p, rows, index) {
+        const m = index || rowIndex(rows);
+        const keys = pointKeys(p);
+        const strong = keys.filter((k) => !k.startsWith('at:'));
+        for (const k of strong.length ? strong : keys) {
+            const i = m.get(k);
+            if (i != null && i >= 0) return i;
+        }
+        return -1;
+    }
+    /** The point's identity for a two-tap pick (its strongest key). */
+    function pointKey(p) { return pointKeys(p)[0] || null; }
+
+    // A click / tap on a point. Mouse (or pen): jump -- hovering already showed the tooltip. Touch: the first tap shows
+    // the tooltip and ARMS that point; a second tap on the same point jumps. A second tap within DOUBLE_TAP_MS is the
+    // chart's double-tap reset (historyPanZoom), not a pick, and disarms. -> { action: 'jump' | 'arm' | 'none', armed }
+    const DOUBLE_TAP_MS = 300;
+    function pointTapAction(armed, key, pointerType, now) {
+        if (!key) return { action: 'none', armed: null };
+        if (pointerType !== 'touch') return { action: 'jump', armed: null };
+        if (armed && armed.key === key) {
+            return now - armed.at >= DOUBLE_TAP_MS ? { action: 'jump', armed: null } : { action: 'none', armed: null };
+        }
+        return { action: 'arm', armed: { key, at: now } };
+    }
+    /** The tooltip's last line: what a click / tap on this point will do. */
+    function pickHint(pointerType, inList) {
+        const how = pointerType === 'touch' ? 'tap again' : 'click the point';
+        return inList ? `${how} to show it in the list below` : `${how} for its details (not in the list below yet)`;
+    }
+
     const api = { MIN_SPAN, SLACK_FRAC, GAP_FLOOR_MS, clampWindow, zoomWindow, panWindow, fetchRange, loadedServes, formatTick, formatRange,
-        gapThreshold, thumbGeometry, thumbDragWindow, trackJumpWindow, windowForRun, wheelIntent };
+        gapThreshold, thumbGeometry, thumbDragWindow, trackJumpWindow, windowForRun, wheelIntent,
+        pointKeys, rowKeys, rowIndex, rowIndexForPoint, pointKey, pointTapAction, pickHint, DOUBLE_TAP_MS };
     root.HistWindow = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

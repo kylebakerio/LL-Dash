@@ -9,10 +9,12 @@
   "modelDirs": [],
   "rpcWorkers": {},
   "strataInstalls": [],
+  "mayaInstalls": [],
   "modelDisplayNames": {},
   "deviceNames": {},
   "machineNames": {},
   "internalRowVariants": [],
   "reliabilityNotes": [],
-  "queue": {}
+  "queue": {},
+  "projection": { "vector": "~/models/Qwen3.8-Flash-Next-experimental-speed-projection.gguf", "scale": 1.0, "layers": [4, 44] }
 }

@@ -529,23 +529,28 @@ export function variantOf(m) {
 // Kyle: "every different prompt is a different PROBLEM". A result of task T at prompt level L3 is the problem `T@L3` (its
 // bonus test `T@L3+bonus`); L2, or no level recorded, is T itself. A config's row no longer includes the level: one row
 // can have run T and T@L3, two problems. The same functions as lib/models.js (promptLevelOf / problemId / problemOf);
-// test/promptlevel.test.js holds the two copies equal.
-const PROBLEM_RE = /^(.+?)@(L\d+)(\+bonus)?$/;
+// test/promptlevel.test.js holds the two copies equal. A SEQUENTIAL run (2026-11-25, CODEBENCH_SEQUENTIAL: a composite's
+// issues one user turn at a time; prompt_level 'L2+seq...') is asked differently too: its problem is `T@L2+seq`, its `+seq`
+// goes with the level, never the variant (test/seqproblem.test.js).
+const PROBLEM_RE = /^(.+?)@(L\d+(?:\+seq)?)(\+bonus)?$/;
+const SEQ_BIT = /^seq$/i;
 // MINIMUM CONFIGS FIRST (Kyle, 2026-10-17): a level problem earns strength points only once this many distinct config
 // rows have a scored result on it (difficultyAdjusted counts its own fitted groups; the server counts the Models page's
 // default rows for the "/N" total and the "not scored yet" markers). lib/models.js LEVEL_MIN_CONFIGS is the same number.
 export const LEVEL_MIN_CONFIGS = 5;
-/** 'L3' / 'L3+careful-tone' -> 'L3'; null, '' or 'L2+docs' -> 'L2'. */
+/** The problem's level: 'L3' / 'L3+careful-tone' -> 'L3'; 'L2+seq' / 'L2+seq+slim' -> 'L2+seq'; null, '' or 'L2+docs' -> 'L2'. */
 export function promptLevel(pl) {
-    const l = String(pl == null ? '' : pl).split('+')[0].trim().toUpperCase();
-    return /^L\d+$/.test(l) ? l : 'L2';
+    const bits = String(pl == null ? '' : pl).split('+').map((b) => b.trim());
+    const l = bits[0].toUpperCase();
+    return (/^L\d+$/.test(l) ? l : 'L2') + (bits.slice(1).some((b) => SEQ_BIT.test(b)) ? '+seq' : '');
 }
-/** 'L2+careful-tone' / 'L3+careful-tone' -> 'careful-tone'; 'L2' / 'L3' / null -> null. */
+/** 'L2+careful-tone' / 'L3+careful-tone' -> 'careful-tone'; 'L2' / 'L3' / 'L2+seq' / null -> null ('seq' is the problem's). */
 export function promptVariant(pl) {
-    const bits = String(pl == null ? '' : pl).split('+').slice(1).filter(Boolean);
+    const bits = String(pl == null ? '' : pl).split('+').slice(1).filter((b) => b && !SEQ_BIT.test(b.trim()));
     return bits.length ? bits.join('+') : null;
 }
-/** The problem a result of `task` at `level` answers: T at L2, `T@L3` at L3, `T@L3+bonus` for T's bonus test. */
+/** The problem a result of `task` at `level` answers: T at L2, `T@L3` at L3, `T@L3+bonus` for T's bonus test, `T@L2+seq`
+ *  for a sequential run (`level` a level or a whole prompt_level). */
 export function problemId(task, level) {
     const t = String(task), l = promptLevel(level);
     if (l === 'L2') return t;
@@ -646,13 +651,23 @@ export const FACETS = [
     { id: 'placement', label: 'GPU placement', title: 'devices, split, offload, flash attention, batch sizes' },
     { id: 'build', label: 'engine version', title: 'the engine build that served the run: llama.cpp commit, build dir, backend flags and binary fingerprint, or the Strata version. Off for quality by default (a newer build of the same launch is the same row), on for speed' },
     { id: 'machine', label: 'machine', title: 'CPU, RAM, GPUs, PCIe links, power limits' },
+    // THE KERNEL (2026-11-20, the desktop moved from Linux 7.1.1 to 7.2.15; Kyle: "assumed to not make a difference but be something
+    // we can diagnose or check retrospectively"): off by default on every bar (`offByDefault`: runs blend across kernels unless a
+    // reader separates them) and private (`private`: lib/publicdata.js drops the field, and the public site draws no chip).
+    { id: 'kernel', label: 'kernel', title: 'the Linux kernel the run ran on: the harness machine\'s and the model server\'s (the laptop\'s for a laptop lane). Recorded on new runs, older ones from each machine\'s boot history. Assumed to make no difference: off by default, on to check retrospectively', private: true, offByDefault: true },
     { id: 'served', label: 'date served (cloud)', title: 'the day a cloud model served the run — the model behind a fixed name drifts' },
     { id: 'other', label: 'other flags', title: 'launch flags this dashboard does not classify — kept apart by default, since they could change anything' },
 ];
 export const FACET_DEFAULTS = {
     quality: ['harness', 'context', 'output', 'kv', 'other'],
-    full: FACETS.map((f) => f.id),
+    full: FACETS.filter((f) => !f.offByDefault).map((f) => f.id),
 };
+/** The facets a chip bar or a "folded" list names: every one, but the private ones (`kernel`) on the public site. Read when drawn:
+ *  public/assets/site.js sets window.PUBLIC_SITE after its imports have been evaluated. */
+export function shownFacets() {
+    const pub = typeof window !== 'undefined' && !!window.PUBLIC_SITE;
+    return FACETS.filter((f) => !(pub && f.private));
+}
 
 /** The `answered` marks of several cells (lib/models.js answeredOfRuns), pooled: counts added, notes listed. Display only. */
 export function mergeAnswered(list) {
@@ -668,6 +683,14 @@ export function mergeAnswered(list) {
 export function mergeOverflowed(list) {
     const n = (list || []).reduce((a, t) => a + ((t && t.overflowed && t.overflowed.passed) || 0), 0);
     return n > 0 ? { passed: n } : null;
+}
+/** The `conditional` marks of several cells (lib/models.js conditionalOfRuns: { passed, failed, pending? }), pooled: runs
+ *  whose "Yes, please do so." follow-up passed / failed / passed but not stamped yet, added up. null when none. A mark only:
+ *  no count reads it (a stamped conditional pass counts through the cell's own passes, 2026-11-22). */
+export function mergeConditional(list) {
+    let passed = 0, failed = 0, pending = 0;
+    for (const t of list || []) { const c = t && t.conditional; if (c) { passed += c.passed || 0; failed += c.failed || 0; pending += c.pending || 0; } }
+    return passed || failed ? { passed, failed, ...(pending ? { pending } : {}) } : null;
 }
 /** Per-config `unfinished` maps (lib/models.js unfinishedMap), pooled. They sit BESIDE `tasks`, so nothing that counts
  *  cells sees them. Display and the planner's "waiting for a continuation" only. */
@@ -700,6 +723,8 @@ export function mergeTasks(maps) {
             if (answered) out[id].answered = answered; else delete out[id].answered;
             const ovAll = mergeOverflowed(all);
             if (ovAll) out[id].overflowed = ovAll; else delete out[id].overflowed;
+            const cdAll = mergeConditional(all);
+            if (cdAll) out[id].conditional = cdAll; else delete out[id].conditional;
             continue;
         }
         const attempts = list.reduce((a, t) => a + (t.attempts || 0), 0);
@@ -725,6 +750,10 @@ export function mergeTasks(maps) {
             progressAll: pa.length ? { count: pa.reduce((a, x) => a + x.count, 0), of: pa.reduce((a, x) => a + x.of, 0), regressions: pa.reduce((a, x) => a + (x.regressions || 0), 0),
                 runs: pa.reduce((a, x) => a + x.runs, 0), approx: pa.some((x) => x.approx) } : null };
         if (speed) out[id].speed = speed; else delete out[id].speed;
+        // a composite's runs by bugs fixed (lib/models.js bugsOfRuns, 2026-11-25): summed over the members whose runs count --
+        // only when every one of them has it (the Leaderboard reads it as the problem's credit; never part of the fit here)
+        const bugs = mergeBugs(list);
+        if (bugs) out[id].bugs = bugs; else delete out[id].bugs;
         // passes that came after a re-sent prompt (lib/models.js resentPass): counted over every member, display only
         const rs = list.map((t) => t.resent).filter(Boolean);
         if (rs.length) out[id].resent = { ...rs[0], n: rs.reduce((a, x) => a + (x.n || 0), 0) }; else delete out[id].resent;
@@ -732,8 +761,28 @@ export function mergeTasks(maps) {
         // passing runs that outgrew the context window and carried on (display only): over the members whose passes count
         const overflowed = mergeOverflowed(list);
         if (overflowed) out[id].overflowed = overflowed; else delete out[id].overflowed;
+        // failing runs answered "Yes, please do so." in a follow-up (display only): over the members whose runs count
+        const conditional = mergeConditional(list);
+        if (conditional) out[id].conditional = conditional; else delete out[id].conditional;
     }
     return out;
+}
+
+/** Task cells with runs -> their `bugs` summed ({ fixed, of, runs, byStatus }), or null unless every cell with attempts has it. */
+export function mergeBugs(list) {
+    const xs = (list || []).filter((t) => t && (t.attempts || 0) > 0);
+    if (!xs.length || !xs.every((t) => t.bugs && t.bugs.of > 0)) return null;
+    return { fixed: xs.reduce((a, t) => a + t.bugs.fixed, 0), of: xs.reduce((a, t) => a + t.bugs.of, 0),
+        runs: xs.flatMap((t) => t.bugs.runs || []), byStatus: xs.reduce((a, t) => a + (t.bugs.byStatus || 0), 0) };
+}
+/** A composite cell's bugs in words, always with the denominator: "8/9 bugs" for one attempt, "23/27 bugs over 3 attempts
+ *  (9/9, 8/9, 6/9)" for several; '' for no composite. */
+export function bugsText(b, { each = true } = {}) {
+    if (!b || !(b.of > 0)) return '';
+    const runs = Array.isArray(b.runs) ? b.runs : [];
+    const per = runs.length > 1 ? ` over ${runs.length} attempts${each ? ` (${runs.map(([f, o]) => `${f}/${o}`).join(', ')})` : ''}` : '';
+    return `${b.fixed}/${b.of} bugs${per}${b.byStatus ? ` (${b.byStatus} with no case record: counted by pass/fail)` : ''}`
+        + (b.atCap ? ` (${b.atCap} ran past the 2 h cap under a longer one: 0 bugs, the tree at 2 h was never graded)` : '');
 }
 
 /**
@@ -1297,7 +1346,14 @@ export function pSolve(A, theta, pid) {
 }
 
 export function strengthRank(a) {
-    return a && Number.isFinite(a.lo) ? a.lo : -1;
+    // The low end of the strength range AS PRINTED (whole points), then the share of the 100 difficulty points actually
+    // tested: rows whose ranges start at the same printed number go more-tested first (2026-10-29, Kyle: "when we have
+    // multiple config/models whose bottom number matches, shouldn't we sort them within that score by their % tested
+    // next?"). Was the exact lo, so a 17%-tested row starting at 41.41 sat above a 66%-tested one at 41.34, both "41".
+    // Same 0..1 scale as lo (one chart mixes ranks with lo values); the coverage term (< 0.0001) never crosses a point.
+    if (!a || !Number.isFinite(a.lo)) return -1;
+    const cov = Number.isFinite(a.coverage) ? Math.min(1, Math.max(0, a.coverage)) : 0;
+    return Math.round(a.lo * 100) / 100 + cov * 0.0000999;
 }
 
 /**
@@ -1443,7 +1499,7 @@ export function facetBar(el, storeKey, defaults, onChange, extra = []) {
     const paint = () => {
         el.innerHTML = `<div class="flex flex-wrap items-center gap-1 text-[10px]">
             <span class="text-gray-500 mr-1" title="A facet that is ON keeps runs apart; OFF merges runs that differ only there.">separate runs by:</span>
-            ${FACETS.map((f) => `<button type="button" data-facet="${f.id}" title="${esc(f.title)}"
+            ${shownFacets().map((f) => `<button type="button" data-facet="${f.id}" title="${esc(f.title)}"
                 class="px-1.5 py-0.5 rounded border ${keep.includes(f.id) ? 'border-indigo-500 bg-indigo-600/30 text-indigo-100' : 'border-gray-700 text-gray-500 line-through'}">${esc(f.label)}</button>`).join('')}
             ${extra.map((x) => `<button type="button" data-facet-extra="${esc(x.id)}" title="${esc(x.title || '')}"${x.disabled && x.disabled() ? ' disabled' : ''}
                 class="px-1.5 py-0.5 rounded border ${x.isOn() ? 'border-indigo-500 bg-indigo-600/30 text-indigo-100' : 'border-gray-700 text-gray-500 line-through'}${x.disabled && x.disabled() ? ' opacity-50 cursor-not-allowed' : ''}">${esc(x.label)}</button>`).join('')}
@@ -1509,6 +1565,66 @@ function responseOf(credit) {
 }
 
 /**
+ * SETTING EFFECTS AND MODEL ROWS (2026-10-29, Kyle: "that has been throwing our numbers off so hard for a while, jesus. we
+ * do need to fix that"). The hierarchical fit below (config ability = model ability + shared facet effects + a config
+ * remainder) had two flaws, measured on the 10-29 catalog:
+ *   1. a model row was its ability at the BASELINE settings (KV f16, 128k, ...) -- settings most local models never ran.
+ *      A model whose rows are all KV q8_0 was reported at f16, through a shared kv:q8_0 effect of -0.33 logit (~4 points):
+ *      Flash-Next UD-Q2_K_XL 59.5 on rows of 52.6 / 51.2, the top local model; 27B Q8 54.1 on 51.7 / 48.9. Strata models
+ *      (their int8 KV is no facet) got no such lift: llama.cpp model rows sat 4.9 points above their configs on average,
+ *      Strata ones 2.5 below -- a ~7-point tilt in the default view.
+ *   2. the KV and context effects were not what the data say: paired on the same model and problem, KV q8_0 is +0.5
+ *      points against f16 (133 problems: 27B Q4 88 vs 87%, Ornith 71 vs 74%, ...) where the fit implied -3.7; ctx:96k was
+ *      -0.58 on one paired problem. With the N(0, 0.7^2) prior the shared effects soaked up whatever differed between
+ *      configs (harness version, time, which problems got rerun) and leaked in through the model level's population prior
+ *      (dropping the cloud models alone moves kv:q8_0 from -0.33 to -0.26).
+ * The fix, chosen on held-out prediction (reviews/fitfix-1029; 10 x 15% random cells, leave-one-config-out, keep-10):
+ *   model rows   AS RUN: the model's configs' fitted abilities, each weighted by its scored problems, with only the
+ *                PROTOCOL side experiments taken back to the standard protocol (a careful prompt, a long-cap rerun, another
+ *                harness, thinking off, a template flag, the 60-min cap) -- and only when the model ran the standard one too.
+ *                Its KV type and context stay as it ran them: a model is never reported at a setting it did not run, and
+ *                a model with one config reads its config's number. Held-out: log loss on a model's hidden cells 2.2% under
+ *                the baseline reading; the uncertainty is the model's total information, as before.
+ *   priors       KV type N(0, 0.15^2) and context bucket N(0, 0.25^2) (q8_0 is near-lossless in llama.cpp; a context
+ *                effect is plausible through compaction); every other facet keeps N(0, 0.7^2). Held-out: within noise
+ *                (leave-one-config-out on configs whose KV/context differ from a sibling -0.3%, keep-10 -0.2%, random cells
+ *                -0.1%, the 15 hardest problems +0.4%); kv:q8_0 now -0.14, ctx:64k -0.20, ctx:96k -0.13. A wider remainder
+ *                (0.5, 0.7) was worse on the random, leave-one-config-out and keep-10 folds; estimating the effects from
+ *                within-model contrasts alone was worse on leave-one-config-out (+0.8%).
+ * `hier` (difficultyAdjusted's option) is for the comparison and the tests; every caller uses HIER.
+ */
+export const HIER = Object.freeze({ sdFacet: 0.7, sdFamily: Object.freeze({ kv: 0.15, ctx: 0.25 }), sdEps: 0.35, report: 'asRun' });
+/** The facet families a model row takes back to the standard protocol (when the model also ran it); the others (kv, ctx,
+ *  other launch flags) are how the model was deployed and stay as it ran them. */
+export const HIER_PROTOCOL = Object.freeze(['harness', 'think', 'tmpl', 'cap', 'prompt']);
+/** 'kv:q8_0' -> 'kv'. */
+export const hierFamily = (k) => { const s = String(k), i = s.indexOf(':'); return i > 0 ? s.slice(0, i) : s; };
+/** A fitted group's shared facet keys (the hierarchical fit's): 'kv:q8_0', 'ctx:64k', 'harness:..', 'think:off', 'tmpl:..',
+ *  'cap:60m', 'cap:long', 'prompt:L2+..', 'other:..'; none at the baseline (opencode, KV f16, 128k, thinking on, 120 min). */
+export function hierFacetKeys(g) {
+    const c = g.c || {}, f = c.facets || {}, h = f.harness || {}, out = [];
+    const kv = /(?:cache-type-k|-ctk)\s+(\S+)/.exec((f.kv || []).join(' '));
+    if (kv && kv[1] !== 'f16') out.push('kv:' + kv[1]);
+    const nc = c.n_ctx || (f.context || {}).n_ctx;
+    if (nc) { const k = nc / 1024; const bk = k <= 48 ? '32k' : k <= 80 ? '64k' : k <= 112 ? '96k' : k <= 176 ? null : '256k'; if (bk) out.push('ctx:' + bk); }
+    const runner = c.runner || h.runner;
+    if (runner && runner !== 'opencode' && runner !== 'claude' && runner !== 'agy') out.push('harness:' + runner + (c.scaffold ? '+' + c.scaffold : ''));
+    for (const x of f.output || []) { if (x === '--jinja') continue; out.push(/^(--reasoning|-rea)\s+off$/.test(x) ? 'think:off' : 'tmpl:' + x); }
+    if (h.timeout_s && h.timeout_s <= 3600) out.push('cap:60m');
+    // Two shared facets the config remainder was absorbing (2026-10-14): a time cap over 120 min (180/360/480-min
+    // runs are mostly reruns of tasks that failed or timed out at 120 min, so the effect is selection, strongly
+    // negative, and is NOT carried into the model rows below) and a non-default prompt VARIANT (L2+careful, ...).
+    // The prompt LEVEL is not a facet (2026-10-17, Kyle: "every different prompt is a different PROBLEM"): a result at
+    // L3 is the problem `T@L3`, with a difficulty of its own, so the facet keys on the variant alone, spelled at L2
+    // as the server files it (an L3+careful-tone run shares `prompt:L2+careful-tone` with the L2 ones).
+    const cap = h.timeout_s || c.timeout_s, pv = promptVariant(h.prompt_level || c.prompt_level);
+    if (cap && cap > 7200) out.push('cap:long');
+    if (pv) out.push('prompt:L2+' + pv);
+    for (const x of f.other || []) out.push('other:' + x);
+    return out;
+}
+
+/**
  * A Rasch (one-parameter item-response) fit over groups x tasks: every group has an ability theta,
  * every task a difficulty b, and P(solve) = sigmoid(theta - b) (since 2026-10-14 a 2PL fit: sigmoid(a * (theta - b)),
  * a per-task discrimination a, see below). Fitted jointly on every scored
@@ -1522,7 +1638,7 @@ function responseOf(credit) {
  *
  * groups: [{key, tasks: {taskId: {attempts, credit, excluded}}}] -> Map key -> {rate, lo, hi, theta, se, n}
  */
-export function difficultyAdjusted(groups, { minConfigs = LEVEL_MIN_CONFIGS, credit = 'binary', ranges = true } = {}) {
+export function difficultyAdjusted(groups, { minConfigs = LEVEL_MIN_CONFIGS, credit = 'binary', ranges = true, hier = HIER } = {}) {
     // `ranges: false` (the strength bootstrap's refits, 2026-10-25): every number as usual but no 95% range (lo / hi null);
     // the posterior grids are a fifth of the fit's time and a replicate needs only the strengths. A group (or model) with
     // no scored task in THIS fit -- a resample that drew none of its task groups -- then still gets the strength its
@@ -1595,36 +1711,15 @@ export function difficultyAdjusted(groups, { minConfigs = LEVEL_MIN_CONFIGS, cre
     // HIERARCHICAL ABILITY (2026-09-29, Kyle): config ability = model ability + facet effects + a small
     // config remainder, task difficulties held from the joint fit above.
     //   model ability  alpha_m ~ N(mu, tau^2), mu/tau estimated from well-tested models (empirical Bayes)
-    //   facet effects  beta_f  ~ N(0, 0.7^2): KV type, context bucket, harness, thinking off, template
-    //                  flags, 60-min cap -- each SHARED across models, relative to the baseline (opencode,
-    //                  KV f16, 128k, thinking on, 120-min cap). Near zero while data is thin, and they grow
-    //                  as the data supports them: nothing to "upgrade later".
+    //   facet effects  beta_f  ~ N(0, 0.7^2): harness, thinking off, template flags, 60-min cap, ...; KV type
+    //                  N(0, 0.15^2) and context bucket N(0, 0.25^2) since 2026-10-29 (HIER) -- each SHARED across
+    //                  models, relative to the baseline (opencode, KV f16, 128k, thinking on, 120-min cap). Near
+    //                  zero while data is thin, and they grow as the data supports them.
     //   remainder      eps_g   ~ N(0, 0.35^2): what this exact config shows beyond its model + facets.
     // A thin config is therefore pulled toward ITS OWN MODEL (not the population): a 12-task row can no
     // longer outrank the same model's well-tested evidence, and a genuinely better config rises as fast
-    // as its results justify. Model strength (alpha at the baseline) is what the model picker ranks by.
-    const facetKeys = (g) => {
-        const c = g.c || {}, f = c.facets || {}, h = f.harness || {}, out = [];
-        const kv = /(?:cache-type-k|-ctk)\s+(\S+)/.exec((f.kv || []).join(' '));
-        if (kv && kv[1] !== 'f16') out.push('kv:' + kv[1]);
-        const nc = c.n_ctx || (f.context || {}).n_ctx;
-        if (nc) { const k = nc / 1024; const bk = k <= 48 ? '32k' : k <= 80 ? '64k' : k <= 112 ? '96k' : k <= 176 ? null : '256k'; if (bk) out.push('ctx:' + bk); }
-        const runner = c.runner || h.runner;
-        if (runner && runner !== 'opencode' && runner !== 'claude' && runner !== 'agy') out.push('harness:' + runner + (c.scaffold ? '+' + c.scaffold : ''));
-        for (const x of f.output || []) { if (x === '--jinja') continue; out.push(/^(--reasoning|-rea)\s+off$/.test(x) ? 'think:off' : 'tmpl:' + x); }
-        if (h.timeout_s && h.timeout_s <= 3600) out.push('cap:60m');
-        // Two shared facets the config remainder was absorbing (2026-10-14): a time cap over 120 min (180/360/480-min
-        // runs are mostly reruns of tasks that failed or timed out at 120 min, so the effect is selection, strongly
-        // negative, and is NOT carried into the model rows below) and a non-default prompt VARIANT (L2+careful, ...).
-        // The prompt LEVEL is not a facet (2026-10-17, Kyle: "every different prompt is a different PROBLEM"): a result at
-        // L3 is the problem `T@L3`, with a difficulty of its own, so the facet keys on the variant alone, spelled at L2
-        // as the server files it (an L3+careful-tone run shares `prompt:L2+careful-tone` with the L2 ones).
-        const cap = h.timeout_s || c.timeout_s, pv = promptVariant(h.prompt_level || c.prompt_level);
-        if (cap && cap > 7200) out.push('cap:long');
-        if (pv) out.push('prompt:L2+' + pv);
-        for (const x of f.other || []) out.push('other:' + x);
-        return out;
-    };
+    // as its results justify. Model strength (the model AS RUN, see HIER and below) is what the model picker ranks by.
+    const facetKeys = hierFacetKeys;
     const modelOf = (g) => (g.m && (g.m.weightsKey || g.m.key)) || g.key;
     const mIndex = new Map(), fIndex = new Map();
     const gModel = new Int32Array(G), gFacets = groups.map((g, gi) => {
@@ -1634,7 +1729,10 @@ export function difficultyAdjusted(groups, { minConfigs = LEVEL_MIN_CONFIGS, cre
     const Mn = mIndex.size, F = fIndex.size;
     const alpha = new Float64Array(Mn), beta = new Float64Array(F), eps = new Float64Array(G);
     for (let gi = 0; gi < G; gi++) alpha[gModel[gi]] += theta[gi] / groups.filter((_, k) => gModel[k] === gModel[gi]).length;
-    const P_B = 1 / (0.7 * 0.7), P_E = 1 / (0.35 * 0.35);
+    const H = { ...HIER, ...(hier || {}), sdFamily: { ...HIER.sdFamily, ...((hier && hier.sdFamily) || {}) } };
+    const P_B = new Float64Array(F);   // each facet's prior precision, by its family (HIER)
+    for (const [k, j] of fIndex) { const sd = H.sdFamily[hierFamily(k)] ?? H.sdFacet; P_B[j] = 1 / (sd * sd); }
+    const P_E = 1 / (H.sdEps * H.sdEps);
     let muT = 0, tauT = 1.5;
     const thOf = (gi) => { let t = alpha[gModel[gi]] + eps[gi]; for (const f of gFacets[gi]) t += beta[f]; return t; };
     const thNow = new Float64Array(G);
@@ -1654,7 +1752,7 @@ export function difficultyAdjusted(groups, { minConfigs = LEVEL_MIN_CONFIGS, cre
                 for (let k = 0; k < gr.length; k++) {
                     let d;
                     if (which === 'a') { d = (gr[k] - P_A * (alpha[k] - muT)) / (hs[k] + P_A); alpha[k] += d; }
-                    else if (which === 'b') { d = (gr[k] - P_B * beta[k]) / (hs[k] + P_B); beta[k] += d; }
+                    else if (which === 'b') { d = (gr[k] - P_B[k] * beta[k]) / (hs[k] + P_B[k]); beta[k] += d; }
                     else { d = (gr[k] - P_E * eps[k]) / (hs[k] + P_E); eps[k] += d; }
                     move = Math.max(move, Math.abs(d));
                 }
@@ -1798,23 +1896,51 @@ export function difficultyAdjusted(groups, { minConfigs = LEVEL_MIN_CONFIGS, cre
             strength: st, coverage: cov * scale / 100, avgRate: itemP(1, meanB, theta[gi]),
             theta: theta[gi], se, n: n[gi] });
     });
-    // MODEL strength: the model's ability at the baseline settings (alpha) -- facets and each config's own remainder
-    // left out, so a model's side experiments (KV q4_0, long contexts, a careful prompt, a long-cap rerun) do not drag it
-    // below its main configs -- read through the same S: S(alpha) on every task (2026-10-25; until then the configs'
-    // raw credits, shifted to the baseline settings, on the tasks any of them ran, with the same Beta "run-to-run" term
-    // as the configs'). Its 95% range is alpha's posterior, alpha +- 1.96 / sqrt(hAfin + 1/tau^2), through S (no
-    // double count here: the population prior is not built from the model's own data).
+    // MODEL strength, AS RUN (2026-10-29, see HIER): the mean of its configs' fitted abilities, each weighted by its
+    // scored problems, with a protocol side experiment's effect taken out where the model also ran the standard protocol
+    // (so a careful prompt or a long-cap rerun neither lifts nor drags it), and its KV type / context as it ran them --
+    // read through the same S on every task. Until 10-29 it was alpha, the model at the BASELINE settings (KV f16, 128k):
+    // a q8_0-only model was reported at a KV it never ran, through a shared effect the paired data do not show. A model
+    // with one config reads that config's ability; with none scored in this fit (a bootstrap refit that drew none of its
+    // tasks) its configs weigh equally. `theta` is this ability (lib/autoqueue's prior for a model's new config), `alpha`
+    // the baseline one, `settings` [facet, share of its scored problems] for every facet its number carries.
+    // Its 95% range: theta +- 1.96 / sqrt(hAfin + 1/tau^2) through S -- the model's total information, as before.
     // `coverage` / `n`: the tasks any of its configs ran. Keyed by weights key.
     out.models = new Map();
+    const fName = [...fIndex.keys()], PROTO = new Set(HIER_PROTOCOL);
+    const mGroups = Array.from({ length: Mn }, () => []);
+    for (let gi = 0; gi < G; gi++) mGroups[gModel[gi]].push(gi);
+    const asRun = (mi) => {
+        const gs = mGroups[mi];
+        if (H.report === 'baseline') return { th: alpha[mi], settings: [] };
+        // the protocol families the model has a config row at the standard setting of -- from its rows, not from which of
+        // them scored in THIS fit, so a bootstrap refit that drew none of a thin standard row's tasks reads the same way
+        const free = new Set();
+        for (const gi of gs) { const fams = new Set(gFacets[gi].map((f) => hierFamily(fName[f]))); for (const fam of HIER_PROTOCOL) if (!fams.has(fam)) free.add(fam); }
+        const W = gs.reduce((a, gi) => a + n[gi], 0);
+        let th = 0; const at = new Map();
+        for (const gi of gs) {
+            const wg = W > 0 ? n[gi] / W : 1 / gs.length;
+            if (!wg) continue;
+            let t = theta[gi];
+            for (const f of gFacets[gi]) {
+                const fam = hierFamily(fName[f]);
+                if (PROTO.has(fam) && free.has(fam)) t -= beta[f];
+                else at.set(fName[f], (at.get(fName[f]) || 0) + wg);
+            }
+            th += wg * t;
+        }
+        return { th, settings: [...at].sort((x, y) => y[1] - x[1]) };
+    };
     const mRan = Array.from({ length: Mn }, () => new Set());
     for (const [gi, ti] of obs) mRan[gModel[gi]].add(ti);
     for (const [mk, mi] of mIndex.entries()) {
         if (!mRan[mi].size && ranges) continue;
         const sd = 1 / Math.sqrt(hAfin[mi] + PRIOR_T);
         let cov = 0; for (const j of mRan[mi]) cov += w[j];
-        const st = strengthAt(alpha[mi]);
-        out.models.set(mk, { strength: st, rate: st / 100, lo: ranges ? strengthAt(alpha[mi] - 1.96 * sd) / 100 : null, hi: ranges ? strengthAt(alpha[mi] + 1.96 * sd) / 100 : null,
-            coverage: cov * scale / 100, n: mRan[mi].size, theta: alpha[mi] });
+        const { th, settings } = asRun(mi), st = strengthAt(th);
+        out.models.set(mk, { strength: st, rate: st / 100, lo: ranges ? strengthAt(th - 1.96 * sd) / 100 : null, hi: ranges ? strengthAt(th + 1.96 * sd) / 100 : null,
+            coverage: cov * scale / 100, n: mRan[mi].size, theta: th, alpha: alpha[mi], settings });
     }
     return out;
 }
@@ -2365,13 +2491,14 @@ export function pairwiseCost(a, b) {
  * The quality ladder: every model is a rung, in one of two orders, and each step between adjacent
  * rungs is priced in the other measure.
  *
- *   order 'quality'  rungs by `rank` (strengthRank: the low end of the 95% range, 2026-10-21; y when a point
- *                    has none), worst at the bottom. Climbing a step gains `pts` percentage points of
- *                    the plotted rate (y) for `mult` × the cost; the headline is `perPt` =
- *                    (mult - 1) × 100 ÷ pts, the % more cost per +1 point ("+81% time per +1%": plain
- *                    division, not a log). Below LADDER_MIN_PTS the gain is too small to price. Ranked by
- *                    the low end, a better-proven rung can sit above a higher midpoint: `pts` is then
- *                    negative and the step reads "surer, not higher" (ladderStepText), never as a price.
+ *   order 'quality'  rungs by y (the plotted point estimate), worst at the bottom -- since 2026-11-01
+ *                    (by strengthRank's low end before that, which made the rail zigzag; see the sort
+ *                    below). Climbing a step gains `pts` percentage points of the plotted rate (y) for
+ *                    `mult` × the cost; the headline is `perPt` = (mult - 1) × 100 ÷ pts, the % more
+ *                    cost per +1 point ("+81% time per +1%": plain division, not a log). Below
+ *                    LADDER_MIN_PTS the gain is too small to price. With this order pts is never
+ *                    negative between real rungs, so the "surer, not higher" reading (ladderStepText)
+ *                    is only reachable from a hand-made step now; the code keeps it.
  *   order 'cost'     rungs by x (the cost index), costliest at the bottom. Climbing a step is
  *                    `speedup` × less cost for `pts` of quality (usually negative); the headline is
  *                    `perHalving` = -pts ÷ log2(speedup), the points given up per halving of the cost.
@@ -2400,9 +2527,15 @@ export const LADDER_MIN_PTS = 1, LADDER_MIN_SPEEDUP = 1.1, LADDER_MIN_N = 5;
 export function ladderSteps(points, order = 'quality') {
     const ok = (v) => v != null && Number.isFinite(v);
     const unplaced = points.filter((p) => !ok(p.x) || !ok(p.y) || p.x <= 0);
-    const rk = (p) => (p.rank != null ? p.rank : p.y);   // strengthRank (2026-10-21); a bare point climbs by y
+    // quality order climbs by the plotted point estimate (2026-11-01, Kyle: the ladder
+    // "should be sorted by quality and therefore should never go down and then up" --
+    // ranking rungs by strengthRank put thin records above proven ones and the rail
+    // zigzagged). Every other ranking on the page (boards, pickers, the strength column)
+    // still orders by the LOW END of the range via strengthRank; the ladder shows the
+    // numbers it plots, so its order can differ from the Solve map's -- that is stated
+    // in the card's text, not papered over here. A point's `rank` still rides along.
     const rungs = points.filter((p) => !unplaced.includes(p))
-        .sort(order === 'cost' ? (a, b) => (b.x - a.x) || (a.y - b.y) : (a, b) => (rk(a) - rk(b)) || (a.y - b.y) || (b.x - a.x))
+        .sort(order === 'cost' ? (a, b) => (b.x - a.x) || (a.y - b.y) : (a, b) => (a.y - b.y) || (b.x - a.x))
         .map((p) => ({ ...p, step: null }));
     const enough = (q) => q.n >= LADDER_MIN_N && q.ratio > 0;
     for (let i = 1; i < rungs.length; i++) {
@@ -2462,7 +2595,8 @@ export function ladderStepText(s, { order = 'quality', costWord = 'time', short 
         else if (s.perHalving == null) headline = short ? `${pp(s.pts)}, no speedup` : `${pp(s.pts)}, no real speedup`;
         else headline = short ? `−${f1(s.perHalving)}% / halving` : `−${f1(s.perHalving)}% solve per halving of ${costWord}`;
     } else {
-        // ranked by the low end (strengthRank), a rung can sit above a higher midpoint: surer, not higher -- no price
+        // a rung above a LOWER midpoint: "surer, not higher" -- no price. Unreachable from quality order since
+        // 2026-11-01 (rungs climb by y); kept for hand-made/older steps and cost order callers.
         if (s.pts <= -LADDER_MIN_PTS) headline = short ? `surer, ${pp(s.pts)}` : `surer, not higher: ${pp(s.pts)} at ${X(s.mult)} ${costWord} (a higher low end)`;
         else if (s.mult < 1) headline = s.pts >= LADDER_MIN_PTS ? (short ? `${A}free` : `${A}free: ${pp(s.pts)} at ${X(s.mult)} ${costWord}`) : A + (short ? `${faster}, same` : `${faster}, same quality`);
         else if (s.perPt == null) headline = short ? `${X(s.mult)}, no gain` : `${X(s.mult)} ${costWord}, no real gain`;

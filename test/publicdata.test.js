@@ -2,7 +2,7 @@
 // Tests the OUTPUT: whatever the catalog grows later, these strings must not survive serialization.
 const test = require('node:test');
 const assert = require('node:assert');
-const { sanitizeCatalog, sanitizePayload, scrubString } = require('../lib/publicdata');
+const { sanitizeCatalog, sanitizePayload, scrubString, PUBLIC_SKILL_TAGS } = require('../lib/publicdata');
 
 const fixture = () => ({
     generatedAt: 1,
@@ -58,4 +58,49 @@ test('scrubString: version numbers that look like dotted quads are not addresses
     assert.strictEqual(scrubString('served via 10.10.10.2 and 192.168.1.125:22'), 'served via <ip> and <ip>');
     assert.strictEqual(scrubString('--host 127.0.0.1 --port 8080'), '--host <ip> --port 8080');
     assert.strictEqual(scrubString('bind 0.0.0.0:3000'), 'bind <ip>');
+});
+
+// 2026-11-20: the report card's tag definitions (catalog.skillTags) came straight from codebench tasks/skills.json, a private
+// file kept beside the task notes, and one definition there paraphrased and quoted two tasks' hidden +bonus notes onto the
+// public site. The public catalog now carries only its own reviewed definitions: nothing from the private file passes.
+const skillFixture = () => ({
+    models: [],
+    taskMeta: {
+        'repo-a-task-one+bonus': { repo: 'repo-a', tier: 't1', bonus: true, parent: 'repo-a-task-one', label: 'repo-a-task-one (bonus)',
+            bonus_note: 'SECRET-BONUS-NOTE alpha', skills: ['judgement', 'brand-new-tag'],
+            probes: 'SECRET-PROBES beta', weak_model_failure: 'SECRET-WEAK' },
+    },
+    skillTags: {
+        judgement: 'fixes the underlying issue (SECRET-BONUS-NOTE alpha)',
+        'edge-cases': 'boundaries, and SECRET-PROBES beta',
+        'brand-new-tag': 'SECRET-ORACLE-NOTE gamma',
+    },
+});
+
+test('public catalog: skill tag definitions are the public copy, never the private file\'s text (task notes stay out)', () => {
+    const out = sanitizeCatalog(skillFixture());
+    const json = JSON.stringify(out);
+    for (const bad of ['SECRET-', 'alpha', 'beta', 'gamma']) {
+        assert.ok(!json.includes(bad), `leaked: ${bad}`);
+    }
+    assert.strictEqual(out.skillTags.judgement, PUBLIC_SKILL_TAGS.judgement);
+    assert.strictEqual(out.skillTags['edge-cases'], PUBLIC_SKILL_TAGS['edge-cases']);
+    // a tag with no reviewed public definition keeps its name (tasks still carry it; the report card shows the row) but no text
+    assert.ok(Object.prototype.hasOwnProperty.call(out.skillTags, 'brand-new-tag'));
+    assert.strictEqual(out.skillTags['brand-new-tag'], null);
+    assert.deepStrictEqual(out.taskMeta['repo-a-task-one+bonus'].skills, ['judgement', 'brand-new-tag']);
+});
+
+test('public skill tag definitions: generic text only (no task ids, paths, quotes from task notes or bonus specifics)', () => {
+    const tags = Object.entries(PUBLIC_SKILL_TAGS);
+    assert.ok(tags.length >= 13 && Object.isFrozen(PUBLIC_SKILL_TAGS));
+    for (const [tag, def] of tags) {
+        assert.ok(typeof def === 'string' && def.length > 10 && def.length < 200, `${tag}: one short line`);
+        assert.strictEqual(scrubString(def), def, `${tag}: no paths or addresses`);
+        // no task ids (repo prefixes), no dated quotes (task notes cite "Kyle 2026-10-29: ..."), no parenthetical case lists
+        assert.ok(!/\b(clubapp|tewaza|lldash|preai|codeblog|diaspora|portfolio|em|pw|multi)-[a-z0-9]/i.test(def), `${tag}: names a task`);
+        assert.ok(!/\b20\d\d-\d\d-\d\d\b|\bKyle\b/.test(def), `${tag}: quotes a dated note`);
+    }
+    // a catalog without skillTags gets none (older payloads, other tests' fixtures)
+    assert.ok(!('skillTags' in sanitizeCatalog({ models: [], taskMeta: {} })));
 });

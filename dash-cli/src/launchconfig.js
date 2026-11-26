@@ -56,7 +56,9 @@ export const DEFAULT_DRAFT = { ...DEFAULT_CONFIG, transport: 'WiFi' };
 // server's field for how a multi-device launch is divided (see "split mode"
 // below); it is sent only when a config carries it, so a server from before
 // the field never sees it.
-export const DRAFT_KEYS = [...Object.keys(DEFAULT_CONFIG), 'preserveThinking', 'tuningNote', 'needs', 'splitMode'];
+// `projection` (2026-11-21, the web launcher's Projection switch; lib/projection.js): carried as it is, so a profile saved
+// with it keeps it and a launch from here sends it (the server refuses it where the build cannot; it is never dropped).
+export const DRAFT_KEYS = [...Object.keys(DEFAULT_CONFIG), 'preserveThinking', 'tuningNote', 'needs', 'splitMode', 'projection'];
 
 // The older two-device fields: read from saved/running configs (and kept
 // when a profile is copied verbatim), converted into `devices`, never sent.

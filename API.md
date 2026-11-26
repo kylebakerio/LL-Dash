@@ -97,7 +97,7 @@ Some are tagged events; clients should branch on the prefix:
   "timestamp": 1787386916304,
   "model": "Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf",
   "promptTps": 452.1, "genTps": 21.3,
-  "promptTokens": 1280, "genTokens": 246,
+  "promptTokens": 1280, "genTokens": 246, "depthEnd": 5310,
   "wallTime": 12.1,
   "draftAcceptRate": null, "draftAccepted": null, "draftGenerated": null, "draftMeanLen": null,
   "aborted": false,
@@ -108,6 +108,8 @@ Some are tagged events; clients should branch on the prefix:
 ```
 
 `runId` is unique **per request**, not per launch session.
+`promptTokens` counts only the NEW tokens the request prefilled; `depthEnd` (2026-11-24) is what the slot held when it
+finished (llama.cpp's `stop processing: n_tokens`; bench.sqlite `depth_end`), null when the log line was not seen.
 `prefillTpsMin/Max`, `genTpsMin/Max` are the per-request peak/low computed
 server-side from the request's own sample series (null on rows logged
 before the range columns existed); the CSV carries them as the trailing
@@ -131,6 +133,10 @@ added unless `mmprojOffload: true` asks for VRAM, so an omitted field means
 system RAM — only for builds whose `--help`
 reference lists the flag (checked via the boot-warmed cache behind
 `GET /api/flags`).
+
+The server runs with the queue's environment defaults (2026-11-11, `lib/launchenv.js`): `LLAMA_ARG_CTX_CHECKPOINTS=4`
+unless the dashboard's own environment sets it (codebench's `queue-vars.env` gives every queue item the same 4). A
+`--ctx-checkpoints` flag in the command still wins. Not part of the command, so nothing is added to it.
 
 - `200 { "status": "launching" }`
 - `400 { "error": "..." }` — already running, or invalid config
@@ -182,7 +188,7 @@ llama.cpp). `"row"` is refused with a 400: it is deprecated in llama.cpp and fai
 in `argString` comes later on the command line and wins.
 
 ### POST /api/preview-command
-Same body, no side effects. Returns the exact command that `/api/start`
+Same body, no side effects (a Strata launch with overrides or `images: true` writes its config copy, as `/api/start` does). Returns the exact command that `/api/start`
 would run, plus the resolved device list and any id warnings:
 `200 { "command": "/path/llama-server -m '...' ...", "devices": [...], "warnings": ["AMD Radeon RX 7900 XTX moved from Vulkan0 to Vulkan1; using Vulkan1"] }`
 or `{ "command": "", "error": "..." }`. Shell-quoted, copy-pasteable.
@@ -322,6 +328,26 @@ layerSplit, stageTrim, kernelCopy, temperature, topK, topP }`, `null` where the 
 has `kvTypes` (what `--kv` takes: `int8`, `fp16`, `q4_0`, `k8v4`) and `overrideKeys` (the override fields this server
 merges). Order of `installs` = `strataInstalls` order; the first is the "current" one (`dir` / `serveScript` above).
 
+2026-11-11: each `configs[]` entry carries `missing`: the files it names that this machine does not have (`exe`,
+`tokenizer`, every absolute path among its `args`, every part of a split gguf; `lib/strata.js` `missingFiles`), `[]`
+when it is complete. The web picker marks such a config "files missing" and keeps it pickable.
+
+2026-11-12: a `strataInstalls` entry may carry `exclude`, a list of base file names of that install
+(`{ "dir": "...", "exclude": ["strata-x.json"] }`). Those files are left out of `configs` and of `installs[].configs`, so
+neither the web picker nor dash-cli offers them. Use it for a config that cannot run on this machine. The file stays on
+disk, and a saved profile whose `strataBase` names it still resolves and launches.
+
+2026-11-21 (`lib/maya.js`): **Project Maya** configs are listed here too. `dashboard.config.json` `mayaInstalls` (directories,
+or `{ dir, label, only, exclude, ramMarginGib }`) names Maya installs; their `maya-*.json` configs follow Strata's in
+`configs`, and the installs follow Strata's in `installs`, each with `kind: "maya"`. A Maya install entry adds
+`launcherProblem` (`null`, or why its `queue-serve.sh` cannot run: missing, or not executable) and `ramMarginGib`. A Maya
+config entry adds `model` (`{ name, quant, display }`: "GLM-5.3-Flash", "Maya-M"), `ablation` (`{ file, fittedOn,
+baseOn }`), `ram` (what must be free to launch it: `{ ramGib, headroomGib, marginGib, needGib, needMib }`, `null` when the
+config pins no fixed tier), `problems` (the launcher's) and `overrideKeys`; its `settings` are
+`{ maxContext, temperature, topK, topP, projection, gpu, reasoningEffort }`. The answer adds `mayaOverrideKeys`. A Maya
+config launches through its own install's `queue-serve.sh <config> --port N` on the Strata engine path (`engine:
+"strata"`, `strataBase` = the Maya config).
+
 ### Strata overrides (POST /api/strata/preview, /api/preview-command, /api/start, saved profiles)
 A Strata launch is `{ engine: "strata", strataBase, ...overrides }` (`/api/strata/preview` takes
 `{ base, overrides }`). Every override is optional; blank / `null` keeps the base file's value. lib/strata.js merges
@@ -349,6 +375,120 @@ Refused before anything starts (`/api/strata/preview` answers `{ command: "", er
 cards (`gpu` override, else the file's), and `pipelineWindows` / `residentBudgetGib` on a config whose engine binary does
 not contain that option (Strata 0.1.32 has no `--pipeline-windows`; the binary is read once, the way serve/server.py
 checks for `--tail-role-token`). A profile's `gpu` override also counts for its availability (`GET /api/profiles`).
+
+### Images (the launcher's per-launch switch, 2026-11-13; `lib/images.js`)
+`/api/preview-command` and `/api/strata/preview` answer with `"images"` (also beside an `error`; `null` when the
+launch names no model or base file). It says whether this launch can read pictures here:
+`{ engine, supported, available, projector, bytes, missing: [paths], reason, cost }`, and for Strata also `reader`,
+`model` and `expected`.
+- `supported: false`: the engine cannot read pictures at all. This is a build without `--mmproj`, or a Strata install
+  whose serve/server.py has no `class Vision` or whose engine has no `--vision`. A client hides the switch.
+- `available: false`: `reason` names what is missing, and `missing` lists the paths. That is the projector, or Strata's
+  picture reader `<engine dir>/strata-vision`.
+- `cost`: what the engine's docs say a projector costs.
+- `onCard` (2026-11-13, `lib/projfit.js`): whether the pictures may go on the card for this launch.
+  `{ fits, estimated, card, cardMib, modelMib, projectorMib, needMib, shortMib, headroomMib, marginMib, pictureMib, reason, title }`.
+  `title` is the launcher's tooltip text.
+  - **llama-server** (`/api/preview-command`, when `available`): a VRAM estimate of the resolved command on its first
+    `-dev` card, where llama.cpp puts the projector. The parts are the model's tensors on that card (read from the GGUF
+    header; `lib/gguf.js`), its KV cache, recurrent state, and calibrated buffers. Then it adds the projector file and
+    `pictureMib` (512) for reading a picture. It `fits` only with `marginMib` (1024) to spare on the card's total memory
+    (the cached `--list-devices`, never a probe).
+    - Calibration: Qwen3.8-27B UD-Q4_K_XL, 128k, KV q8_0, MTP, on one 24,560 MiB card. With the projector on the card,
+      that launch ran out of memory at the first picture. It comes out about 0.7 GB short.
+    - `estimated: false` means no estimate, and the reason is given. Causes: `-ot`, `--n-cpu-moe`, `--cpu-moe`, an expert
+      cache, `--mmproj-device`, a draft model, a split mode other than `layer`, partial `-ngl`, an unknown KV type,
+      `-fa off`, `-ub` over 512, an unknown card size, or an unreadable model file.
+  - **Strata**: always `{ fits: false, estimated: false }`. Its GPU picture reader (`strata-vision-hip`, about 1.4 GiB of
+    VRAM) is untested on RDNA3, and the launcher writes the CPU reader. `gpuReader: { path, built }` says whether the
+    install has the GPU reader.
+
+  The web launcher greys out "projector in system RAM" (ticked) unless `fits`. The command is never changed by `onCard`.
+
+Turning it on:
+- **llama-server:** `mmprojEnabled: true` with `mmprojPath`, as before. buildLlamaArgs adds `--mmproj PATH`, plus
+  `--no-mmproj-offload` unless `mmprojOffload: true`.
+- **Strata:** `images: true`. It goes in the body of `/api/strata/preview` beside `{ base, overrides }`, or in the
+  launch config for `/api/preview-command` / `/api/start`. It is a launch option, not an override:
+  `strata.resolveLaunch(base, overrides, { images })` reads it from its third argument only.
+  - The launch is a copy, `logs/strata-dashboard/<base>.<install version>.images.dash.json` (its log `.images.dash.log`).
+    It holds the overrides, `--vision` and
+    `"vision": { exe: <engine dir>/strata-vision, mmproj, model: <the --native gguf>, gpu: false, max_tokens: 300, threads }`.
+    That is the CPU picture reader, in the shape Strata's setup writes for `--vision cpu`.
+  - The projector is the base file's own `vision.mmproj`. Failing that, it is an `mmproj*.gguf` beside the `--native`
+    gguf or one folder up, where Strata's setup puts it.
+  - A config that cannot read pictures here is refused with the reason.
+
+`images` off leaves every command exactly as it was. The web launcher keeps the switch off at every page load,
+profile load and engine switch, and it saves profiles with `mmprojEnabled: false` and no `images`. The queue's presets
+(`lib/queue.js`) call `resolveLaunch` without the option, so a benchmark item never reads pictures.
+
+### Maya configs (POST /api/strata/preview, /api/start, saved profiles; 2026-11-21, `lib/maya.js`)
+A Maya config takes only `maxContext` (`--max-context`), `temperature` / `topK` / `topP` (its `"sampling"`) and
+`projection` (below). Strata's own fields (`kv`, `kvResident`, `ropeScaling`, `ropeScale`, `spec`, `specMinP`,
+`pipelineWindows`, `residentBudgetGib`, `gpu`, `layerSplit`, `stageTrim`, `kernelCopy`) are refused with their names, and
+`images: true` is refused. Nothing that differs from the base: the base file itself. Otherwise a copy
+`logs/maya-dashboard/<base>[-ablate].<version>.<content>.dash.json` (with its own `.dash.log`): `<content>` is a number
+made from the copy's settings, so the same settings give the same file and other settings never overwrite it. The base
+file is never written. A launcher that is not executable is refused (the queue runner execs it too).
+
+`/api/strata/preview` answers a Maya base with `"maya": { kind, model, launcherProblem, ram }` (also beside an `error`),
+`ram` = `ramNeed` + `availableMib` (MemAvailable now) + `enough`.
+
+`/api/start` with a Maya config: the cards its config's `"gpu"` names are claimed (a queue item on any of them is `409
+CARD_BUSY`; `minCards` from the same list), and its fixed RAM tier is a gate need: `MAYA_GLM_RAM_GB` +
+`MAYA_GLM_RAM_HEADROOM_GB` (Maya's default 6) + the install's `ramMarginGib` (default 4) GiB must be free (`MemAvailable`,
+read at the request) or the answer is `409 UNAVAILABLE_HERE` with both numbers in its `reason` (`lib/topology.js`
+`needs.memAvailableMib`; `allowUnavailable: true` lifts it, as for every `UNAVAILABLE_HERE`). A Maya launcher that cannot
+run: `400 { "error": "Maya launcher: ..." }`.
+
+**Projection for a Maya config** is Maya's own refusal ablation: the direction file the config names (`"ablate":
+{ "file", "model", "fitted_on" }`, loaded by `--ablate FILE`). On writes the config's ablation DEFAULT, `"ablate":
+{ "default": true }` (Maya's documented switch: every request that leaves `ablate` out is projected; opencode sends
+none) into a `<base>-ablate...` copy; the engine args stay as written (`--ablate FILE --ablate-default off`). The
+`projection` answer has `engine: "maya"`, `vector` (the direction file), `scale` (the config's, else the file's
+`maya.ablate.scale`), `span: "every main layer"`, `row: "refusal ablation on"` and `note` (what it was fitted on, the
+thinking caveat, the config's `reasoning_effort`). `available: false` when the config names no direction, the file is
+not here, the config does not load it (`--ablate`), or it was made for another model; `baseOn` when the config has the
+default on already (`ablate.default`, `sampling.ablate`, or the engine started with it on).
+
+**Rows** (`lib/models.js`): a queue run launched by a Maya install's `queue-serve.sh` is filed by its config's model
+(`model_name` + `installer.quant`): `local:glm-5.3-flash:maya-m~maya`, "GLM-5.3-Flash Maya-M (Maya engine)" -- never by
+the `model_path` Maya's `/props` reports (`pack/full` for a `--glm-pack` config). The `-ablate` copy is
+`...~maya~ablate`, "refusal ablation on". The pre-launch identity (`lib/configid.js`), the running cell and the stored
+row agree.
+
+### Projection (the launcher's Projection switch, 2026-11-21; `lib/projection.js`)
+A refusal-direction control vector for Qwen3.8-Flash-Next (Strata ships it as the "experimental speed projection"; it
+is not a speed feature). After each of the configured layers the hidden state loses one direction, on every
+hyper-connection stream. The vector and its settings come from `dashboard.config.json` `projection`:
+`{ "vector": "<.gguf>", "scale": 1.0, "layers": [4, 44], "sha256": "<optional>" }`.
+
+`/api/preview-command` and `/api/strata/preview` answer with `"projection"` (also beside an `error`; `null` when there is
+no base file): `{ engine, supported, available, wanted, reason, vector, scale, first, last, model, cost, row }`, plus
+`flags`, `build: { id, binary, wrapper, knows }` and `note` (the build entry's `projectionNote`) for llama-server, and
+`baseOn` for Strata.
+- `supported: false`: this engine cannot. A llama-server build without `--control-vector-mode` (read from the binary or
+  the `libllama-common` beside it, through a wrapper's `exec` line; never `--help`), or a Strata engine without
+  `--cvec-mode`. Stock llama.cpp has no such option, and stock Avalon ignores `--control-vector` on Flash-Next.
+- `available: false`: `reason` says why: no vector configured or not on this machine, a model the vector was not made
+  for (its `controlvector.model_hint` and width against the model's GGUF header or EXL3 `config.json`; Swift is refused
+  by name), a control vector already in Extra arguments, or a Strata base with an add-mode vector.
+- `baseOn` (Strata): the base file sets it already (a `...-esp.json`); it launches as it is.
+
+Turning it on: `projection: true` (or `"on"`) in the launch config, or in `overrides` for `/api/strata/preview`. It is a
+setting, saved with a profile (a `bench · ` profile's queue preset has it too).
+- **llama-server:** buildLlamaArgs adds `--control-vector-scaled <vector>:<scale> --control-vector-layer-range <first>
+  <last> --control-vector-mode project`.
+- **Strata:** the copy `logs/strata-dashboard/<base>-esp.<install version>.dash.json` with `--control-vector-scaled
+  <vector>:<scale> --control-vector-layer-range <first> <last> --cvec-mode project --cvec-dir per-layer` (any control
+  vector the base had is replaced; a config default `"sampling": { "experimental_speed_projection": false }` is taken out).
+
+Where it cannot be, the launch is refused with the reason: never launched without it. `/api/start` also refuses any
+command that carries `--control-vector-mode` on a build without it, or `--control-vector` on a Flash-Next model on such a
+build (`rawLaunchProblem`). A run with it is its own row, `<model>~esp` ("projection on"), on both engines: never pooled
+with the stock runs, and its tasks are not the stock config's (lib/models.js `controlVectorVariant`, `strataVariant`).
+Off (no key, `false`): every command exactly as before.
 
 ### GET /api/models/catalog · GET /api/model?key=<key>
 **Diagnostic tasks** (2026-10-17): a task whose task.yaml `category` includes `diagnostic` (a functional
@@ -411,6 +551,10 @@ THIS machine and never stored (2026-10-12):
     lists no devices
   - `devices`: for `moved` / `substitute` only — the profile's device list re-pointed at this machine, for a client
     to load in place of the saved one. (`/api/start` resolves the same way, so sending the saved list also works.)
+  - `missing` (2026-11-11): only when a file the profile needs is not on this machine (its model, every part of a split
+    gguf, its draft model, its mmproj when enabled; a Strata profile's base file and every file that file names;
+    `lib/profilefiles.js`). Such a profile is `unavailable` whatever its cards, and `reason` names the files:
+    `"Needs its file Qwen3.8-27B-UD-Q6_K_XL.gguf (not on this machine: deleted or moved)."`
 - `topology`: as `GET /api/topology`.
 
 A client should list runnable profiles first and not launch an `unavailable` one without asking (`/api/start`
@@ -445,9 +589,11 @@ Name is URL-encoded (it may contain spaces or `/`).
 ## Telemetry
 
 ### GET /api/telemetry/latest
-`200 { "t": <ms epoch>, "stats": {...} }` (`{ "t": 0, "stats": null }` until
+`200 { "t": <ms epoch>, "stats": {...}, "lanes": [...], "totals": {...}, "live": {...} }` (`{ "t": 0, "stats": null }` until
 the first sample). The server polls `monitor.py` (:8081) at a fixed rate and
-caches — this endpoint never shells out. `stats`:
+caches — this endpoint never shells out. `lanes` is this tick's busy queue lanes and the dashboard's own server (`own`, 2026-11-02; each with `shown`, see
+`GET /api/lanes/live`) and `totals` their sums, the sidebar's numbers (2026-10-29; dash-cli's TOKENS rows print them
+while `totals.busy`). `stats`:
 
 ```json
 { "hosts": { "local":  { "cpu_name", "cpu_util", "cpu_temp", "ram_used", "ram_total", "process_ram", "net_bytes", "net_by_interface", "error" },
@@ -521,6 +667,26 @@ request's exact `prompt_per_second` from the tap (`tap`) while the lane is busy.
 > 5 s contributes 0. Polling this keeps the lane taps and ~1 Hz engine polls alive; they stop
 30 s after the last poll. The web UI polls it every 1 s while combined, 3 s otherwise.
 
+Since 2026-10-29 (Kyle: the sidebar showed 0 t/s while Monitor showed a lane at 60-80 t/s) every answer also carries
+the numbers the views print, decided once here (`lib/lanetps.js` `shownRates` / `totalsOf`):
+
+- each lane's `shown: { gen, prefill }`: its generation rate while `phase` is `gen` (else `0`), its prompt-read rate
+  while `phase` is `prefill` and a rate is known (else `null`, shown as `-`). Monitor's server cards print these.
+- `totals: { busy, servers, gen, prefill, prefilling }`: the sums of `shown` (`prefill` `null` while no lane reads a
+  prompt; `prefilling` = how many do) and `busy` = any lane not `idle`, which is when the sidebar's cards show the
+  lanes instead of the single-server lines. The sidebar prints these; the answer with no lane has them too.
+- a lane's `active` is true whenever its `phase` is not `idle`, whichever source saw the work (before, it was the tap's
+  word alone, so a lane serving without a record proxy -- a shell item's own server -- read `active: false`).
+
+The old `gen` / `prefill` / `genText` / `prefillText` sums are unchanged (`prefill` there still adds each lane's last
+read).
+
+Since 2026-11-02 the model this dashboard launched itself (Launch page; Strata or llama-server) is listed too while it is
+up, as one more record with `own: true`, `lane: "lldash"`, no tap (`tap: null`, `connected: false`), `enginePort` = its
+port, and the same phase / rates / `shown` fields, sampled like a lane (Strata `GET /metrics`, llama-server `GET /slots`;
+its stdout progress line fills a llama read's rate). `totals` include it, so the sidebar and Monitor show it beside any
+queue lane, each once. It is left out when a queue lane's engine is that same port, and from the public live file.
+
 ### GET /api/queue — lane cards (2026-10-12)
 The queue API itself is `lib/queue.js` `handleApi`. Its `lanes` rows additionally carry, computed per request for this
 machine (`lib/queue.js` `laneCardInfo`, `lib/topology.js` `laneCards`):
@@ -557,6 +723,21 @@ lane, not the bottom); its "dup" on a waiting item sends none. Any other value i
 (oldest→newest; null for missing numeric fields). `deviceStats` is the CSV's
 `devices_json` column (every launch device at completion), `null` on rows
 logged before it existed.
+
+Rows from bench.sqlite (queue legs, proxy recordings) also carry `dbId` (their `requests.id`, 2026-11-24).
+
+### GET /api/logs/request?db=<requests.id> | ?run=<csv run_id>
+`200 { "row": {...} }` — one request in the `/api/logs/recent` row shape (2026-11-24), `404` when there is none. A CSV
+request (`run`) is read from its bench.sqlite copy. The History chart opens a point's details with it when the point's
+row is not loaded in Recent Requests.
+
+### GET /api/logs/range?from=<ms>&to=<ms>&max=<n>[&view_from&view_to | &window=default]
+The History chart's points for a time window (server-side downsampled): `{ from, to, extent, defaultWindow, total,
+totalInView, downsampled, bucketMs, models, points: [ { t, p, g, pt, gt, m, ds?, de?, i?, r? } ] }` -- `p` / `g` prompt
+and gen t/s, `pt` / `gt` new prompt and generated tokens, `m` an index into `models`; since 2026-11-24 `ds` / `de` the
+tokens in the slot before / after the request (bench.sqlite `depth_start` / `depth_end`; the tooltip's "context at
+end"), `i` a bench.sqlite-only point's `requests.id`, `r` a CSV point's run id (the keys of the chart -> table link).
+Each only when known.
 
 ### GET /api/logs/samples?runId=<run_id>[&at=<ms>]
 `200 { "samples": [...], "note"?, "reason"? }` — the sample series for that request (2026-10-22, lib/reqsamples.js):

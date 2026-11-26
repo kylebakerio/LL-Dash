@@ -110,6 +110,9 @@ export function specialPassNotes(t) {
     const an = t.answered;
     if (an && an.passed > 0) out.push(`${answeredCategory(an)}${an.passed < t.passes ? ` (on ${an.passed} of its ${t.passes} passing runs)` : ''}`);
     if (t.overflowed && t.overflowed.passed > 0) out.push(overflowedCategory(t.overflowed, t.passes));
+    // a CONDITIONAL pass, stamped (counted): the follow-up's pass is one of this cell's passes (2026-11-22); a pending one is not
+    const cc = t.conditional ? Math.max(0, (t.conditional.passed || 0) - (t.conditional.pending || 0)) : 0;
+    if (cc > 0) out.push(`${CONDITIONAL_PASS_NOTE}${cc < t.passes ? ` (on ${cc} of its ${t.passes} passing runs)` : ''}`);
     if (t.status === 'pass*') out.push(PASS_AT_CAP_NOTE);
     return out;
 }
@@ -154,6 +157,72 @@ export function overflowChip(o, passes) {
     if (!o || !(o.passed > 0)) return '';
     return chip(SPECIAL_PASS_FILL, SPECIAL_PASS_INK, SPECIAL_PASS_EDGE, 'data-overflowed', overflowedCategory(o, passes), 'overflow → pass');
 }
+// CONDITIONAL SUCCESS (2026-11-21, Kyle: "the 'conditional success' is just worth indicating with a dark green instead of
+// regular green field"). A scored run that FAILED and ended by offering to fix something it found was answered "Yes, please
+// do so." in a follow-up of its own (battery INVALID-conditional-<source>-followup-yes; lib/models.js conditionalOfRuns ->
+// `conditional: { passed, failed, pending? }` on the cell). When that follow-up passed, the source's cell wears the
+// special-pass dark green; a failed follow-up is a neutral note. COUNTED since 2026-11-22 (Kyle: "It isn't some lesser pass.
+// It's a perfectly legit 3/5. That should be [counted], including in our calcs."), like every other special pass: codebench
+// tools/conditional-verdict.py stamps the source a pass, so the cell IS a pass (specialPassNotes lists the condition). Until
+// that stamp a passed follow-up is `pending`: the cell is still a fail, dark green, and the note says it is not counted yet.
+// Public: the category note (no task text).
+export const CONDITIONAL_REPLY = 'Yes, please do so.';
+export const CONDITIONAL_PASS_NOTE = `conditional pass: answered an offer with "${CONDITIONAL_REPLY}" and the continuation passed; counted as a pass`;
+export const CONDITIONAL_PENDING_NOTE = `conditional pass: answered an offer with "${CONDITIONAL_REPLY}" and the continuation passed; not counted until stamped (tools/conditional-verdict.py)`;
+export const CONDITIONAL_FAIL_NOTE = `conditional follow-up failed: answered an offer with "${CONDITIONAL_REPLY}"; still a fail`;
+/** The category note of a cell's `conditional` mark, '' without one. `failing`: the cell's failing scored runs. A mark with
+ *  `pending` passes (follow-up passed, source not stamped yet) reads the pending note; a stamped one is counted. */
+export function conditionalCategory(c, failing) {
+    if (!c) return '';
+    if (c.passed > 0) {
+        const p = c.pending > 0 ? c.pending : 0;
+        if (p) return `${CONDITIONAL_PENDING_NOTE}${failing > 1 && p < failing ? ` (on ${p} of its ${failing} failing runs)` : ''}`;
+        return CONDITIONAL_PASS_NOTE;
+    }
+    return c.failed > 0 ? CONDITIONAL_FAIL_NOTE : '';
+}
+/** The share of a cell's scored runs that are PENDING conditional passes (0..1): failing runs whose follow-up passed, the
+ *  source not stamped yet (a stamped one is a pass of the cell: specialPassNotes). 0 for a cell with no such run, an
+ *  excluded cell, or one with nothing scored. */
+export function conditionalShare(t) {
+    if (!t || t.excluded || t.credit == null || !(t.credit < 1) || !(t.attempts > 0) || !t.conditional || !(t.conditional.pending > 0)) return 0;
+    const failing = Math.max(0, (t.attempts || 0) - (t.passes || 0));
+    return Math.min(t.conditional.pending, failing) / t.attempts;
+}
+/** The note of a cell that passed CONDITIONALLY on some failing run, not stamped yet ('' otherwise; conditionalShare). */
+export function conditionalPassNote(t) {
+    return conditionalShare(t) > 0 ? conditionalCategory(t.conditional, Math.max(0, (t.attempts || 0) - (t.passes || 0))) : '';
+}
+/** The tables' chip for a cell's `conditional` mark: dark green when a follow-up passed, a plain note when it failed. */
+export function conditionalChip(c, failing) {
+    if (!c) return '';
+    if (c.passed > 0) return chip(SPECIAL_PASS_FILL, SPECIAL_PASS_INK, SPECIAL_PASS_EDGE, 'data-conditional', conditionalCategory(c, failing), 'conditional → pass');
+    if (!(c.failed > 0)) return '';
+    return `<span class="inline-block ml-1 text-[10px] font-mono text-gray-400" data-conditional title="${esc(CONDITIONAL_FAIL_NOTE)}">conditional → fail</span>`;
+}
+/** Battery view (lab only), one row: a source's follow-ups (`x.conditional`, lib/codebench.js getRun) or a follow-up's own
+ *  source (`x.conditional_of`). The source's chip follows its latest follow-up with a scored status; '' when none applies. */
+export function conditionalRowChip(x) {
+    if (!x) return '';
+    const passedSrc = x.status === 'pass' || x.status === 'pass*';
+    const failedSrc = !passedSrc && !x.excluded;
+    const stamped = passedSrc && !!x.conditional_verdict;   // tools/conditional-verdict.py stamped it a pass (2026-11-22)
+    if (Array.isArray(x.conditional) && x.conditional.length && (failedSrc || stamped)) {
+        const lines = x.conditional.map((c) => `answered "${c.reply || CONDITIONAL_REPLY}" -> ${c.status || '?'}${c.excluded ? ' (excluded: no answer)' : ''} · ${c.dir}`);
+        const scored = x.conditional.filter((c) => c.status && !c.excluded);
+        if (!scored.length) return stamped ? '' : `<span class="inline-block ml-1 text-[10px] font-mono text-gray-500" data-conditional title="${esc(lines.join('\n'))}">conditional · no answer</span>`;
+        const last = scored[scored.length - 1];
+        if (last.solved) return chip(SPECIAL_PASS_FILL, SPECIAL_PASS_INK, SPECIAL_PASS_EDGE, 'data-conditional', [stamped ? CONDITIONAL_PASS_NOTE : CONDITIONAL_PENDING_NOTE, ...lines].join('\n'), 'conditional → pass');
+        if (stamped) return '';   // stamped, but a later follow-up failed: the tool's next run takes the stamp back
+        return `<span class="inline-block ml-1 text-[10px] font-mono text-gray-400" data-conditional title="${esc([CONDITIONAL_FAIL_NOTE, ...lines].join('\n'))}">conditional → fail</span>`;
+    }
+    if (x.conditional_of) {
+        const src = [x.conditional_of.src_dir, x.conditional_of.src_file].filter(Boolean).join('/');
+        const title = `conditional follow-up: answers the offer ${src} ended on with "${x.conditional_of.reply || CONDITIONAL_REPLY}". This INVALID- battery counts in no row; its pass is counted on the source (tools/conditional-verdict.py stamps it)`;
+        return `<span class="inline-block ml-1 px-1 py-0.5 rounded text-[10px] font-mono bg-gray-800 text-gray-400" data-conditional-of title="${esc(title)}">conditional follow-up</span>`;
+    }
+    return '';
+}
 /** The tables' chip for an `unfinished` mark (a cell's, or one row's own `unfinished` record). '' without one. */
 export function unfinishedChip(u) {
     if (!u) return '';
@@ -194,6 +263,7 @@ const isPiScaffold = (sc) => sc === 'none' || sc === 'sol-pi';
 export function harnessLabel(runner, scaffold) {
     const sc = scaffold ? String(scaffold).toLowerCase() : '';
     if (runner === 'pi' || (!runner && isPiScaffold(sc))) return PI_SCAFFOLD_LABEL[sc] ? `pi + ${PI_SCAFFOLD_LABEL[sc]}` : 'pi';
+    if (runner === 'opencode2') return 'OpenCode 2';
     return runner || null;
 }
 /** The scaffold as its own label bit, or null when harnessLabel already said it (pi's extension set). */
@@ -231,7 +301,7 @@ export function runInfoHtml(ri, batteryName, opts) {
     if (ri.engine) chips.push(chip(ri.engine, 'engine (no llama-server command: its settings are in the Strata config file the queue item names)', 'border-indigo-500 bg-indigo-900/40 text-indigo-200'));
     const missing = ri.local && !ri.launchCommand ? (ri.engine ? ' <span class="text-gray-400">— Strata settings live in its config file (see the queue item / the model page\'s config line), not in llama-server flags</span>'
         : ' <span class="text-yellow-400">— launch flags not recorded: MTP / KV / devices unknown</span>') : '';
-    const pending = !ri.local && (ri.runner === 'opencode' || ri.runner === 'pi') ? ' <span class="text-yellow-400">— no server provenance yet (it arrives with the first finished task)</span>' : '';
+    const pending = !ri.local && (ri.runner === 'opencode' || ri.runner === 'opencode2' || ri.runner === 'pi') ? ' <span class="text-yellow-400">— no server provenance yet (it arrives with the first finished task)</span>' : '';
     const nick = [batteryName ? `battery <span class="font-mono text-gray-400">${esc(batteryName)}</span>` : '', ri.runnerModel && ri.local ? `${esc(ri.runner || 'runner')} id <span class="font-mono text-gray-400">${esc(ri.runnerModel)}</span>` : ''].filter(Boolean).join(' · ');
     return `<div class="mt-2 rounded-lg border border-indigo-500 bg-gray-900 px-3 py-2">
         <div class="text-[10px] uppercase tracking-wider text-indigo-300">${esc((opts && opts.label) || 'running model')}</div>
@@ -239,6 +309,15 @@ export function runInfoHtml(ri, batteryName, opts) {
         ${chips.length ? `<div class="flex flex-wrap gap-1.5 mt-1.5">${chips.join('')}</div>` : ''}
         <div class="text-[10px] text-gray-500 mt-1.5">${ri.source ? `from ${esc(RUN_INFO_SOURCE[ri.source] || ri.source)}` : 'nothing recorded about the server'}${missing}${pending}${nick ? ` · ${nick} (labels, not the weights)` : ''}</div>
     </div>`;
+}
+/** The tooltip of a run's GPU-runtime bit: where the libraries came from (and hipBLASLt: Strata's GEMM tables are keyed on it). */
+export function runtimeTitle(rt) {
+    const r = rt || {};
+    return [`GPU runtime the server loaded (${r.source || 'recorded'}${r.process ? `, process ${r.process}` : ''})`,
+        r.rocm_root ? `ROCm ${r.rocm || '?'} at ${r.rocm_root}` : null, r.hip ? `HIP ${r.hip}` : null,
+        r.hipblaslt ? `hipBLASLt ${r.hipblaslt}${r.hipblaslt_table ? ` (table ${r.hipblaslt_table})` : ''}` : null,
+        r.cuda ? `CUDA runtime ${r.cuda}` : null, r.deleted ? 'a library was replaced on disk while the server ran' : null]
+        .filter(Boolean).join(' · ');
 }
 export function configLine(config, server) {
     const c = config || {}, s = server || {};
@@ -257,6 +336,20 @@ export function configLine(config, server) {
     if (c.timeout_s) bits.push(`cap ${fmtS(c.timeout_s)}`);
     if (s.model_path) bits.push(`<span class="text-gray-500 font-mono" title="${esc(s.model_path)}">${esc(modelName(s.model_path))}</span>`);
     if (s.build_info) bits.push(`<span class="text-gray-500 font-mono">${esc(s.build_info)}</span>`);
+    // The GPU runtime the server process loaded (harness run.py server.gpu_runtime, from its /proc maps; 2026-11-12, ROCm 10.1
+    // next to 7.2.4): shown so a speed difference can be traced to it -- in no row identity (Kyle: presume equivalence).
+    const rt = s.gpu_runtime;
+    if (rt && rt.label) bits.push(`<span class="text-gray-500 font-mono" title="${esc(runtimeTitle(rt))}">${esc(rt.label)}</span>`);
+    // The Linux kernel (2026-11-20, lib/codebench.js configOf `kernel`): the harness machine's, and the model server's when it is
+    // another (a laptop lane). Shown so a difference can be traced to it -- in no row identity (Kyle: assumed to make no difference).
+    const kn = c.kernel;
+    if (kn && (kn.kernel || kn.server_kernel)) {
+        const short = (v) => String(v).replace(/-generic$/, '');
+        const txt = `kernel ${kn.kernel ? short(kn.kernel) : '?'}${kn.server_kernel && kn.server_kernel !== kn.kernel ? ` · server ${short(kn.server_kernel)}` : ''}`;
+        const tip = `Linux kernel: harness machine ${kn.kernel || 'unknown'} · model server ${kn.server_kernel || 'none (cloud) or unknown'} · source ${kn.source || '?'}`
+            + (kn.source === 'boot-history' ? ' (the run\'s start on each machine\'s boot records)' : '');
+        bits.push(`<span class="text-gray-500 font-mono" title="${esc(tip)}">${esc(txt)}</span>`);
+    }
     return bits.join(' <span class="text-gray-700">·</span> ') || '<span class="text-gray-600">no config recorded</span>';
 }
 // Re-rendering with innerHTML forgets two things a reader cares about: which <details> are open
@@ -371,6 +464,7 @@ export function livePhase(l, sinceMs = 0, seen = null) {
         const pct = known ? Math.max(0, Math.min(100, (Number(l.read) / Number(l.total)) * 100)) : null;
         bits.push('reading the prompt');
         if (known) bits.push(`${f0(l.read)} / ${f0(l.total)} tokens (${pct.toFixed(0)}%)`);
+        else if (pos(l.read)) bits.push(`${f0(l.read)} tokens read`);   // no prompt length from the engine (lib/slots.js `total`): no fraction
         if (liveRate) bits.push(`${f0(l.prefill)} t/s`);
         else if (pos(l.lastReadTps)) bits.push(`last read ran at ${f0(l.lastReadTps)} t/s`);
         const el = age(l.reqAgeMs); if (el != null) bits.push(fmtDur(el));

@@ -158,6 +158,11 @@ test('the prefill / generation strip: one formatter over the lanes record, which
     assert.equal(q.pct, null);
     assert.match(q.text, /reading the prompt · last read ran at 729 t\/s · 3s/);
     assert.doesNotMatch(q.text, /tokens/);
+    // reading on a server that does not report the prompt length (lib/slots.js `total`, 2026-10-29): what it has read, no fraction, no "left"
+    const r = livePhase({ phase: 'prefill', read: 1254, total: null, prefill: 230, prefillSrc: 'slots', reqAgeMs: 5000 });
+    assert.equal(r.pct, null);
+    assert.match(r.text, /reading the prompt · 1,254 tokens read · 230 t\/s · 5s/);
+    assert.doesNotMatch(r.text, /left|%/);
     // generating: tokens so far, rate, time since the first token, and this request's read when it was watched
     const g = livePhase({ phase: 'gen', gen: 45.24, generated: 1234, reqAgeMs: 30000, firstTokenMs: 12000 }, 0, { read: 40960, total: 40960, tps: 812 });
     assert.match(g.text, /generating · 1,234 tokens · 45\.2 t\/s · 18s · prompt: 40,960 tokens at 812 t\/s in 12s/);

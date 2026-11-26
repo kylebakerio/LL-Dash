@@ -104,7 +104,7 @@ export function createBoardView(root, { onOpenRun } = {}) {
                 + '<code>INVALID-*</code> batteries are left out entirely. '
                 + '<b>strength /100</b> is the Models page\'s number for the config these batteries belong to — the same fit, on that page\'s settings (tensor-split rows and f32ssm copies folded in by default, its chart chips) — so it matches the Models page config for config. '
                 + 'A strength marked <i>pooled</i> is shared with batteries outside this row (a tensor-split or f32ssm-copy row folded into its base config, launch-unrecorded runs the Models page pools); the raw columns are always this row\'s own. '
-                + 'The Models page\'s per-model rows rank a MODEL (all its configs, at the baseline settings), not a config, so they need not equal any row here.',
+                + 'The Models page\'s per-model rows rank a MODEL (its configs weighted by how many problems each ran, at the KV and context it ran them), not a config, so they need not equal any row here.',
             onRow: (r) => { if (onOpenRun && r.dirs && r.dirs.length) onOpenRun(r.dirs[0]); },
             emptyText: 'No scored batteries yet.',
         });

@@ -7,9 +7,12 @@
 // Wires itself into index.html's #tab-models / #models-view without script.js needing to know
 // anything but "hide this view when another tab is clicked".
 
-import { esc, fmtDur, fmtN, harnessLabel, pollEvery, ctxLabel, catalogStore, statusChip, answeredChip, overflowChip, unfinishedChip, answeredLines, answeredCategory, unfinishedLines, unfinishedCategory, PASS_AT_CAP_NOTE, SPECIAL_PASS_FILL, SPECIAL_PASS_EDGE, UNFINISHED_FILL, UNFINISHED_HATCH } from '../benchmarks/util.js';
-import { promptVariant, problemId, LEVEL_MIN_CONFIGS, STATUS_COLOR, createLeaderboard, QUALITY_COLUMNS, commonTaskSet, weightsOf, weightsLabel, configText, ctxText, FACETS, FACET_DEFAULTS, groupConfigs, relSolveTimes, groupMetrics, facetBar, mergeTasks, mergeUnfinished, foldTensorRun, foldFileRun, fileVariantRows, timeKeepWith, fileSpeedModels, FILE_FACET, FILE_FACET_LABEL, overviewCatalog, inQualityFit, difficultyAdjusted, ADJ_COLUMN, strengthByDir, qualityMetricsFor, wilson, showPopover, hidePopover, ladderSteps, ladderStepText, LADDER_MIN_PTS, LADDER_MIN_SPEEDUP, LADDER_MIN_N, fitFor, ladderPointOf, bestConfigOf, BEST_CONFIG_MIN_N, BEST_CONFIG_MIN_FRAC, strengthRank, HIGHLIGHT, modelMatcher, ensureHighlightStyle, SERIES, compareRows, compareMany, compareTag, compareColor, likeSegments, manySegments, taskOutcome, taskFamily, overlaps, reportCard, REPORT_CARD_THIN, speedOf, partialCreditOf, fastSpeedOf, speedConfigShare, relIndexOf, SPEED_BANDS, SPEED_MIN_REQ, strengthGap, rangeNote } from '../shared/leaderboard.js';
+import { esc, fmtDur, fmtN, harnessLabel, pollEvery, ctxLabel, catalogStore, statusChip, answeredChip, overflowChip, unfinishedChip, answeredLines, answeredCategory, unfinishedLines, unfinishedCategory, PASS_AT_CAP_NOTE, SPECIAL_PASS_FILL, SPECIAL_PASS_EDGE, UNFINISHED_FILL, UNFINISHED_HATCH, conditionalChip, conditionalCategory } from '../benchmarks/util.js';
+// a cell's conditional-pass chip (2026-11-21; util.js conditionalChip): '' without the mark
+const condChip = (t) => conditionalChip(t && t.conditional, t ? Math.max(0, (t.attempts || 0) - (t.passes || 0)) : 0);
+import { promptVariant, problemId, LEVEL_MIN_CONFIGS, STATUS_COLOR, createLeaderboard, QUALITY_COLUMNS, commonTaskSet, weightsOf, weightsLabel, configText, ctxText, FACETS, shownFacets, FACET_DEFAULTS, groupConfigs, relSolveTimes, groupMetrics, facetBar, mergeTasks, mergeUnfinished, foldTensorRun, foldFileRun, fileVariantRows, timeKeepWith, fileSpeedModels, FILE_FACET, FILE_FACET_LABEL, overviewCatalog, inQualityFit, difficultyAdjusted, ADJ_COLUMN, strengthByDir, qualityMetricsFor, wilson, showPopover, hidePopover, ladderSteps, ladderStepText, LADDER_MIN_PTS, LADDER_MIN_SPEEDUP, LADDER_MIN_N, fitFor, ladderPointOf, bestConfigOf, BEST_CONFIG_MIN_N, BEST_CONFIG_MIN_FRAC, strengthRank, HIGHLIGHT, modelMatcher, ensureHighlightStyle, SERIES, compareRows, compareMany, compareTag, compareColor, likeSegments, manySegments, taskOutcome, taskFamily, overlaps, reportCard, REPORT_CARD_THIN, speedOf, partialCreditOf, fastSpeedOf, speedConfigShare, relIndexOf, SPEED_BANDS, SPEED_MIN_REQ, strengthGap, rangeNote , bugsText } from '../shared/leaderboard.js';
 import { createLoadPanel, nextPaint, RESULTS_STEPS, RESULTS_TITLE } from '../shared/loadbar.js';
+import { curatedBoard, curatedNarrowItemHtml, CURATED_LAYOUT_CSS, CURATED_NARROW_PX, curatedConfidence, confidenceText, curatedBootStatus, curatedRangeNote, compositesOf } from '../shared/curated.js';   // the Leaderboard (2026-11-22 "curated board"; 11-23: one row per model, one config each)
 // The overview fit by battery dir, for the detail page's strength column; recomputed when the catalog object changes.
 const strengthDirCache = { at: null, k: null, v: null };
 // Batteries running now and their current task (GET /api/models/running), for the grid's glowing cells; polled while
@@ -131,6 +134,7 @@ function init() {
     let shownTask = null;   // the task page on show, so popstate can tell "already here" from "switch"
     let shownModel = null;  // the same for a model's page: { key, ctx } (ctx.view is its open tab, ctx.setView switches it)
     let shownCompare = null; // the same for a compare page: its two row ids, joined
+    let shownCurated = false; // the curated board is on show (#results/curated)
 
     function showError(msg) { errEl.textContent = msg; errEl.classList.remove('hidden'); }
     function clearError() { errEl.classList.add('hidden'); }
@@ -495,7 +499,7 @@ function init() {
         const q = g.q || qualityMetricsFor(g.tasks, null);
         const a = adj && adj.get(g.key);
         const rt = rel && rel.get(g.key);
-        const folded = FACETS.map((f) => f.id).filter((id) => !(keep || []).includes(id));
+        const folded = shownFacets().map((f) => f.id).filter((id) => !(keep || []).includes(id));   // the kernel facet: private (2026-11-20)
         const excl = Object.values(g.tasks).filter((t) => t.excluded).length;
         const lines = [];
         lines.push(`<div class="text-xs font-semibold text-gray-100">${esc(g.m.display)}</div>`);
@@ -651,7 +655,10 @@ function init() {
                         if (copy && !copyRows.has(copy)) copyRows.set(copy, []);
                         (copy ? copyRows.get(copy) : rows).push({
                             key: copy ? (c.fileFoldedFrom || m.key) : m.key, label: copy ? `${fam} · ${copy} copy` : fam,
-                            sublabel: [c.buildId ? `build ${c.buildId}` : null, c.specType, c.ctx && `${ctxLabel(c.ctx)} ctx`].filter(Boolean).join(' · '),
+                            // a launch without llama-server flags (Maya, Strata: lib/models.js speedServing) is named by its
+                            // serving config -- install, config file, cards, context -- or its rows would all read "256k ctx"
+                            sublabel: c.serving ? [c.configKey, c.serving === 'maya' && c.ctx ? `${ctxLabel(c.ctx)} ctx` : null].filter(Boolean).join(' · ')
+                                : [c.buildId ? `build ${c.buildId}` : null, c.specType, c.ctx && `${ctxLabel(c.ctx)} ctx`].filter(Boolean).join(' · '),
                             sublabelFull: c.id || c.configKey,
                             metrics: {
                                 prefill32k: p.prefillTps != null ? { v: p.prefillTps, n: p.n, note } : null,
@@ -703,8 +710,9 @@ function init() {
         const spec = BOARDS[id];
         const out = [];
         for (const rows of boardCandidates(id).values()) {
-            // The strength column picks a model's config by the LOW END of its range, as the ladder, the pickers and the
-            // Benchmarks board do (Kyle 2026-10-15: "they should all agree"); other columns pick by their value. On the
+            // The strength column picks a model's config by the LOW END of its range, as the pickers and the
+            // Benchmarks board do (Kyle 2026-10-15: "they should all agree"; the ladder stopped ranking this way on
+            // 2026-11-01, its rungs climb by the plotted estimate); other columns pick by their value. On the
             // quality boards the pick is leaderboard.js bestConfigOf, the one rule (2026-10-21): only configs with enough
             // scored tasks compete, so a thin config cannot stand for its model on any column. Speed rows keep their own
             // bar (3 samples at the point, above).
@@ -852,7 +860,7 @@ function init() {
 
     // the Speed x quality card's line under its title, per view (the card's first draw and the view switch)
     const FV_SUB = {
-        ladder: 'The quality ladder — every row a rung (the Solve map\'s Rows switch), ranked by the low end of its range, each step priced in the other measure',
+        ladder: 'The quality ladder — every row a rung (the Solve map\'s Rows switch), rungs climbing by the plotted strength estimate, each step priced in the other measure',
         frontier: 'Strength against what it costs to get a solve. Up and to the left is better; the staircase is the frontier — every row on it (the Solve map\'s Rows switch) is not beaten on both at once.',
     };
 
@@ -891,6 +899,7 @@ function init() {
                   <svg class="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.45 4.39l3.08 3.08a.75.75 0 11-1.06 1.06l-3.08-3.08A7 7 0 012 9z" clip-rule="evenodd"/></svg>
                   <input id="mv-search" placeholder="Highlight models…" value="${esc(search)}" class="field !w-60 !pl-8" aria-label="Highlight models" title="Type part of a model's name, family or quant: matching models get a gold ring in every chart and board below. Nothing is hidden." />
                 </div>
+                <button id="mv-curated" class="btn btn-sm" title="The Leaderboard: one row per model, each on one config -- its official entry's config, else the one with the most problems">Leaderboard →</button>
                 <button id="mv-reload" class="btn btn-sm" title="Reload the catalog">Reload</button>
               </div>
             </div>
@@ -937,7 +946,7 @@ function init() {
                 <span class="legend-item"><span class="legend-sw" style="background:${STATUS_COLOR.fail}"></span>fail</span>
                 <span class="legend-item"><span class="legend-sw" style="background:#4a4f5c"></span>excluded</span>
                 <span class="legend-item"><span class="legend-sw" style="background:rgba(148,163,184,0.14)"></span>not attempted</span>
-                <span class="legend-item" title="counts exactly as a pass; the condition is on hover: the code passed the tests although the run hit the time limit (pass*), or the run stopped to ask a question, the original prompt was re-supplied (re-sent at the end of the run, or a continuation of its saved session), and then it passed, or it passed after the conversation outgrew the context window (the agent compacted and carried on)"><span class="legend-sw" style="background:${SPECIAL_PASS_FILL};box-shadow:inset 0 0 0 1px ${SPECIAL_PASS_EDGE}"></span>passed under special conditions</span>
+                <span class="legend-item" title="counts exactly as a pass, a conditional pass included (the run failed and ended offering to fix something more, was answered &quot;Yes, please do so.&quot; in a follow-up, and that follow-up passed); the condition is on hover: the code passed the tests although the run hit the time limit (pass*), or the run stopped to ask a question, the original prompt was re-supplied (re-sent at the end of the run, or a continuation of its saved session), and then it passed, or it passed after the conversation outgrew the context window (the agent compacted and carried on)"><span class="legend-sw" style="background:${SPECIAL_PASS_FILL};box-shadow:inset 0 0 0 1px ${SPECIAL_PASS_EDGE}"></span>passed under special conditions</span>
                 <span class="legend-item" title="the run stopped to ask a question that has not been answered with the original prompt yet: in no count, pass rate or strength until it is"><span class="legend-sw" style="background:${UNFINISHED_FILL};background-image:repeating-linear-gradient(135deg, ${UNFINISHED_HATCH} 0 1px, transparent 1px 4px)"></span>unfinished: awaiting answer</span>
                 <span class="legend-item"><span class="legend-sw" style="background:transparent;box-shadow:0 0 0 1.5px #93c5fd, 0 0 6px #60a5fa"></span>running now</span>
                 <span class="legend-item" title="a task a running battery still has to run (the rest of its list, after the one it is on)"><span class="legend-sw" style="background:rgba(148,163,184,0.14);background-image:radial-gradient(circle, #60a5fa 0 2.5px, rgba(15,23,42,0.9) 2.5px 3.5px, transparent 3.5px)"></span>queued in a running battery</span>
@@ -1105,7 +1114,8 @@ function init() {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(applyHighlight, 80);
         });
-        overviewEl.querySelector('#mv-reload').addEventListener('click', () => { drawn = null; load(true); });   // asked for by hand: drawn again even when the server says nothing changed
+        overviewEl.querySelector('#mv-reload').addEventListener('click', () => { drawn = null; load(true); });
+        overviewEl.querySelector('#mv-curated').addEventListener('click', () => openCurated());   // asked for by hand: drawn again even when the server says nothing changed
         overviewEl.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', () => openModel(b.dataset.pick)));
 
         // charts
@@ -1237,8 +1247,9 @@ function init() {
 
         // "best per model" = the MODEL, not its luckiest config (Kyle, 2026-09-29): a max over configs with
         // unequal evidence rewards the thinnest row (winner's curse). One row per model: every config's tasks
-        // pooled (fractional credit), ranked by MODEL strength (the hierarchical fit's model ability at the
-        // baseline settings, fit.adj.models). Its representative config (for popups, time, cost) is the
+        // pooled (fractional credit), ranked by MODEL strength (the hierarchical fit's model ability AS RUN: its
+        // configs weighted by scored problems, at the KV / context it ran; fit.adj.models, since 2026-10-29 -- until
+        // then at the baseline settings, KV f16 128k, which most local models never ran). Its representative config (for popups, time, cost) is the
         // model's most-tested config. "all configs" still shows every config with its own strength.
         const modelRowCache = new Map();
         const bestPerModel = () => {
@@ -1308,6 +1319,8 @@ function init() {
                 // pass*: the category note everywhere; the lab adds the run's wall clock (charts.js capWallLine)
                 + (cell.atCap ? `<div class="mt-1 pl-2" style="border-left:3px solid ${SPECIAL_PASS_EDGE}"><div class="text-gray-300">${esc(PASS_AT_CAP_NOTE)}</div>${cell.capWall ? `<div class="text-gray-400">${esc(capWallLine(cell.capWall))}</div>` : ''}</div>` : '')
                 + (cell.answered ? `<div class="mt-1 pl-2" style="border-left:3px solid ${SPECIAL_PASS_EDGE}"><div class="text-gray-300">${esc(answeredCategory(cell.answered, cell.answered.passed > 0 ? 'passed' : 'failed'))}</div>${answeredLines(cell.answered).map((l) => `<div class="text-gray-400">${esc(l)}</div>`).join('')}</div>` : '')
+                // a run answered "Yes, please do so." in a follow-up (charts.js cellOf `conditional`): the note (counted once stamped)
+                + (cell.conditional ? `<div class="mt-1 pl-2" style="border-left:3px solid ${cell.conditionalPass || cell.conditional.passed > 0 ? SPECIAL_PASS_EDGE : '#6b7280'}"><div class="text-gray-300">${esc(conditionalCategory(cell.conditional, cell.conditionalFailing))}</div></div>` : '')
                 + (cell.unfinished ? `<div class="mt-1 pl-2" style="border-left:3px solid ${UNFINISHED_FILL}"><div class="text-gray-300">${esc(unfinishedCategory(cell.unfinished))}${cell.unfinishedOnly ? '' : ' (another run of it)'}</div>${unfinishedLines(cell.unfinished).map((l) => `<div class="text-gray-400">${esc(l)}</div>`).join('')}</div>` : '')
                 + `<div class="text-gray-500">${counts.seen ? `solved by ${counts.solved} of ${counts.seen} rows here` : 'no row here has run it'}${dr ? ` · ${dr.text} by difficulty` : ''}</div>`,
                 { pin: true, actions: [...(PUBLIC ? [] : [{ label: 'Task page →', onClick: () => openTask(task) }]), { label: 'Model details →', onClick: () => openModel(r._g.m.key) }] });
@@ -1322,7 +1335,7 @@ function init() {
         let gridChart = null;   // the Solve map's chart, so a tick only repaints it
         const paintGrid = () => {
             const desc = overviewEl.querySelector('#mv-grid-desc');
-            if (desc) desc.innerHTML = `${GRID_DESC[gridRank] || ''} Tasks run in the same order on every row: <b class="text-gray-300">easiest on the left, hardest on the right</b>, by task difficulty from the same fit (recomputed as results arrive; tasks nobody has run sit at the far right). Green is a pass, a green-over-red cell a task passed on only some of its runs, amber a timeout, red a miss, dark grey excluded, faint grey never attempted. <b class="text-gray-300">Dark green</b> (with a light edge): passed under special conditions — it counts exactly as a pass, and the hover says which condition: the code passed the tests although the run hit the time limit (pass*), or the run stopped to ask a question, the original prompt was re-supplied (re-sent at the end of the run, or a continuation of its saved session), and then it passed, or it passed after the conversation outgrew the context window (the agent compacted and carried on). <b class="text-gray-300">Hatched mid gray</b>: unfinished — the run stopped to ask a question not yet answered with the original prompt; it is in no count, pass rate or strength until it is. A <b class="text-gray-300">glowing blue outline</b> is the task a battery is running now; a <b class="text-gray-300">blue dot</b> is a task that battery still has queued (the rest of its list). Tap a model's name for its details, or a box for that task: its page lists every model that ran it.${gridCells === 'subtests' ? ' <b class="text-gray-300">Sub-tests view</b>: each box shows <b class="text-gray-300">progress beyond base</b>: of the hidden-test cases the untouched base code fails, the share the runs turned green (hover: "+1 of 6 new"), summed over its runs; an amber corner marks regressions (cases the base passes that the run broke). Tasks without a recorded baseline show the raw share of assertions passed; results recorded before assertions were logged keep their pass/fail colour; ≈ marks figures derived from totals or an older oracle version. <b class="text-gray-300">Strength in this view is fitted from these partial points</b> (each task counted once, whatever its number of sub-tests), not from pass / fail; the task order follows that fit too.' : ''}${chartRows === 'all' ? ' <b class="text-gray-300">All configs</b>: every config a model ran, indented under its best one.' : ''}`;
+            if (desc) desc.innerHTML = `${GRID_DESC[gridRank] || ''} Tasks run in the same order on every row: <b class="text-gray-300">easiest on the left, hardest on the right</b>, by task difficulty from the same fit (recomputed as results arrive; tasks nobody has run sit at the far right). Green is a pass, a green-over-red cell a task passed on only some of its runs, amber a timeout, red a miss, dark grey excluded, faint grey never attempted. <b class="text-gray-300">Dark green</b> (with a light edge): passed under special conditions — it counts exactly as a pass (a <b class="text-gray-300">conditional pass</b> included: the run failed and ended offering to fix something more, was answered “Yes, please do so.” in a follow-up, and that follow-up passed), and the hover says which condition: the code passed the tests although the run hit the time limit (pass*), or the run stopped to ask a question, the original prompt was re-supplied (re-sent at the end of the run, or a continuation of its saved session), and then it passed, or it passed after the conversation outgrew the context window (the agent compacted and carried on). <b class="text-gray-300">Hatched mid gray</b>: unfinished — the run stopped to ask a question not yet answered with the original prompt; it is in no count, pass rate or strength until it is. A <b class="text-gray-300">glowing blue outline</b> is the task a battery is running now; a <b class="text-gray-300">blue dot</b> is a task that battery still has queued (the rest of its list). Tap a model's name for its details, or a box for that task: its page lists every model that ran it.${gridCells === 'subtests' ? ' <b class="text-gray-300">Sub-tests view</b>: each box shows <b class="text-gray-300">progress beyond base</b>: of the hidden-test cases the untouched base code fails, the share the runs turned green (hover: "+1 of 6 new"), summed over its runs; an amber corner marks regressions (cases the base passes that the run broke). Tasks without a recorded baseline show the raw share of assertions passed; results recorded before assertions were logged keep their pass/fail colour; ≈ marks figures derived from totals or an older oracle version. <b class="text-gray-300">Strength in this view is fitted from these partial points</b> (each task counted once, whatever its number of sub-tests), not from pass / fail; the task order follows that fit too.' : ''}${chartRows === 'all' ? ' <b class="text-gray-300">All configs</b>: every config a model ran, indented under its best one.' : ''}`;
             const rateTag = (g) => { const a = CG.adj.get(g.key); return a ? `  ${Math.round(a.rate * 100)} [${Math.round(a.lo * 100)}–${Math.round(a.hi * 100)}] · ${Math.round((a.coverage || 0) * 100)}% tested` : ''; };   // strength /100, 95% range, coverage
             // sub-tests: colour each box by the hidden-test assertions passed over all its runs, so a
             // near miss (8 of 9) reads differently from a flat fail; boxes with no assertion record
@@ -1339,11 +1352,12 @@ function init() {
                     const txt = `${p.approx ? '≈ ' : ''}+${p.count} of ${p.of} new beyond base${p.runs > 1 ? ` (over ${p.runs} runs)` : ''}`
                         + `${p.regressions ? ` · ${p.regressions} regression${p.regressions === 1 ? '' : 's'} (base passes now failing)` : ''}`
                         + `${a ? ` · raw ${a.passed}/${a.total}` : ''}${p.approx ? ' · approximate: from totals or an older oracle version' : ''}`;
-                    return [id, { ...t, credit: partialCreditOf(t), passes: p.count, attempts: p.of, status: t.credit >= 1 ? t.status : tail, cellText: txt, regress: p.regressions || 0 }];
+                    // (no `conditional` mark here: it is about runs, and these counts are sub-tests)
+                    return [id, { ...t, credit: partialCreditOf(t), passes: p.count, attempts: p.of, status: t.credit >= 1 ? t.status : tail, cellText: txt, regress: p.regressions || 0, conditional: undefined }];
                 }
                 if (!a || !a.total) return [id, t];
                 const f = a.passed / a.total;
-                return [id, { ...t, credit: partialCreditOf(t), passes: a.passed, attempts: a.total, status: f >= 1 ? 'pass' : tail, cellText: `passed ${a.passed} of ${a.total} sub-tests (raw: no baseline for this task yet)` }];
+                return [id, { ...t, credit: partialCreditOf(t), passes: a.passed, attempts: a.total, status: f >= 1 ? 'pass' : tail, cellText: `passed ${a.passed} of ${a.total} sub-tests (raw: no baseline for this task yet)`, conditional: undefined }];
             }));
             // Structured label fields for the grid's label table (charts.js taskGrid): name | strength [range] | tested.
             // `label` stays the full one-line text -- it is the tooltip title.
@@ -1557,11 +1571,11 @@ function init() {
             const desc = overviewEl.querySelector('#mv-ladder-desc');
             if (desc) desc.innerHTML = (byCost
                 ? `Every model is a point: <b class="text-gray-300">up = ${faster}</b> (${tokens ? 'output tokens per solve' : 'relative solve time'}, log, slowest at the bottom), <b class="text-gray-300">right = better</b> (${rateWord}), both to scale; the rail joins them slowest to fastest. Each step is priced in quality: <b class="text-gray-300">% of solve rate given up per halving of ${costWord}</b> = percentage points given up ÷ log₂(speedup), so −4% means each halving of ${costWord} costs 4 percentage points (steps under ${LADDER_MIN_SPEEDUP}× have no rate). The bar through each point is its 95% interval.`
-                : `Every row is a point: <b class="text-gray-300">height = its ${rateWord}</b>, <b class="text-gray-300">left–right = its ${tokens ? 'output tokens per solve' : 'relative solve time'}</b> (log), both to scale, so a tall step is a big gain and a long lean a big cost; the rail joins them worst to best <b class="text-gray-300">by the low end of each 95% range</b>, as every quality ranking on this page, so a thin record cannot out-rank a proven one (a step that goes down is <i>surer, not higher</i>: a higher low end under a lower midpoint), and the bar through each point is its 95% interval. Each step up is priced in ${costWord}: <b class="text-gray-300">% more ${costWord} per +1%</b> = (${costWord} ratio − 1) × 100 ÷ percentage points gained, so +10% means each percentage point of solve rate cost 10% more ${costWord} (steps under +${LADDER_MIN_PTS}%, one percentage point, have no rate).`)
+                : `Every row is a point: <b class="text-gray-300">height = its ${rateWord}</b>, <b class="text-gray-300">left–right = its ${tokens ? 'output tokens per solve' : 'relative solve time'}</b> (log), both to scale, so a tall step is a big gain and a long lean a big cost; the rail joins them worst to best <b class="text-gray-300">by the plotted strength estimate itself</b>, so it only ever climbs (before 2026-11-01 it was ranked by each 95% range's low end, like the boards, which made it zigzag); the boards, pickers and Solve map still rank by that <b class="text-gray-300">low end</b>, so a thin record can sit higher here than it ranks there, and the bar through each point is its 95% interval. Each step up is priced in ${costWord}: <b class="text-gray-300">% more ${costWord} per +1%</b> = (${costWord} ratio − 1) × 100 ÷ percentage points gained, so +10% means each percentage point of solve rate cost 10% more ${costWord} (steps under +${LADDER_MIN_PTS}%, one percentage point, have no rate).`)
                 + ` Solve-rate changes (+1.4% solve, −3.0% solve) are <b class="text-gray-300">percentage points of solve rate</b>, not relative change.
                 The ${costWord} ratio of a step is <b class="text-gray-300">head to head</b>: the geometric mean of ${tokens ? 'output tokens' : 'wall time'}, upper ÷ lower rung, over the tasks <i>both</i> solved. When the rung just below shares under ${LADDER_MIN_N} solved tasks, the step is priced against the nearest lower rung that shares ${LADDER_MIN_N} (<i>vs #k</i>); when none does it is <b class="text-gray-300">≈ indirect</b>, the ratio of the two ${tokens ? 'tokens-per-solve figures' : 'relative times'}, each measured on its own tasks: a rough estimate that can even point the wrong way${steps.length ? ` (${nIndirect} of ${steps.length} steps here)` : ''}. A point's position is its own index, so a rail can lean against its label; the label is the head-to-head number.
                 <span class="text-amber-300">Amber</span>: a step that is paid for. <span class="text-green-300">Green, free</span>: ${faster} <i>and</i> better, head to head. <b class="text-gray-300">Dashed</b>: the two rungs' 95% intervals overlap, so the step may be noise${steps.length ? ` (${nNoise} of ${steps.length} steps here; ${nFree} free)` : ''}.
-                Step labels sit beside their rails where they fit without covering a name; the rest (and all of them on a phone) are in the tooltip — hover or tap a point — and in the table below. The rows are the Solve map's <b class="text-gray-300">Rows</b> switch (${chartRows === 'combined' ? 'combined: one per model, every config pooled' : chartRows === 'top' ? 'best config per model' : 'all configs'}), each at its fastest ${tokens ? 'config' : `speed config (by measured throughput, with at least ${SPEED_MIN_REQ} requests; a row whose runs were not all there is placed at its tasks re-priced at that config's rates, an estimate)`}. Tap a point or a name for that row.${unplaced.length ? ` Not placed (no ${tokens ? 'token count' : 'relative time'}): ${unplaced.map((u) => esc(u.label)).join(', ')}.` : ''}`;
+                Step labels sit beside their rails where they fit without covering a name; the rest (and all of them on a phone) are in the tooltip — hover or tap a point — and in the table below. Names and step labels are faint by default; they light up for whichever rung you hover or tap — tap it again (a mouse: one click) to open its row. The rows are the Solve map's <b class="text-gray-300">Rows</b> switch (${chartRows === 'combined' ? 'combined: one per model, every config pooled' : chartRows === 'top' ? 'best config per model' : 'all configs'}), each at its fastest ${tokens ? 'config' : `speed config (by measured throughput, with at least ${SPEED_MIN_REQ} requests; a row whose runs were not all there is placed at its tasks re-priced at that config's rates, an estimate)`}. Tap a point or a name for that row.${unplaced.length ? ` Not placed (no ${tokens ? 'token count' : 'relative time'}): ${unplaced.map((u) => esc(u.label)).join(', ')}.` : ''}`;
             const box = overviewEl.querySelector('#mv-ladder-box');
             if (box) box.style.height = `${Math.max(320, rungs.length * 30 + 90)}px`;
             const tbl = overviewEl.querySelector('#mv-ladder-table');
@@ -1587,6 +1601,9 @@ function init() {
                       const s = r.step;
                       const tone = !s ? 'text-gray-600' : s.free ? 'text-green-300' : 'text-amber-300';
                       const w = s ? ladderStepText(s, { order: byCost ? 'cost' : 'quality', costWord, rank: rankOf }) : null;
+                      // no grayed rows any more (2026-11-01): quality order climbs by y, so a rung is never "above
+                      // yet lower" -- the only case that was ever grayed (2026-10-29). A cost-order step that gives
+                      // up quality already says so in its own cell.
                       return `<tr class="border-b border-gray-800 cursor-pointer" data-ladder-key="${esc(r.key)}"${rowHit(r) ? ' data-hl="1"' : ''}>
                         ${td(N - i, 'text-gray-500')}${td(esc(r.label), 'text-gray-200')}
                         ${td(`${pc(r.y)} <span class="text-gray-500">${pc(r.lo)}–${pc(r.hi)}</span>`, 'text-right font-mono text-gray-200')}
@@ -1738,7 +1755,7 @@ function init() {
     // job: a fresh open only asks it for the route, and it comes back through showRoute with fromHistory set.
     async function openModel(key, fromHistory) {
         if (!fromHistory && NAV) { const tab = detailCtx.view; detailCtx.view = 'speed'; routeTo({ tab: 'models', model: key, view: tab }); return; }
-        shownTask = null; shownModel = null; shownCompare = null;
+        shownTask = null; shownModel = null; shownCurated = false; shownCompare = null;
         if (!fromHistory) {
             try { history.pushState({ tab: 'tab-models', model: key }, '', '#results/' + encodeURIComponent(key)); }
             catch { /* history is unavailable in some embedded views; navigation still works */ }
@@ -1788,7 +1805,9 @@ function init() {
             openTask: PUBLIC ? null : (t) => openTask(t),
             // Go through history rather than straight to the overview, so the in-page button and
             // the browser's Back end up in the same place instead of disagreeing by one entry.
-            onBack: () => { if (NAV) NAV.up('#results'); else if (history.state && history.state.model) history.back(); else { shownModel = null; dropPageCharts(); showOverview(); } },
+            // A model page opened cold from a link (the public home page's shortlist): its entry is the page the reader
+            // came in on, so the in-page button shows the overview here rather than going Back out of the site.
+            onBack: () => { if (NAV) NAV.up('#results'); else if (history.state && history.state.model && !history.state.cold) history.back(); else { shownModel = null; dropPageCharts(); showOverview(); if (!NAV) { try { history.replaceState(null, '', location.pathname + location.search); } catch { /* embedded view */ } } } },
             // Land in the Benchmarks tab's battery list with this battery open -- or, with a task, in Live showing that task.
             openBattery: (dir, task) => routeTo({ tab: 'bench', sub: 'codebench', view: task ? 'live' : 'runs', dir, task }),
         };
@@ -1799,6 +1818,194 @@ function init() {
 
     // ------------------------------------------------------------ task page
     // One codebench task across every model: #results/task/<id>. Same history pattern as a model.
+    // ------------------------------------------------------------ the curated board (2026-11-22, ui/shared/curated.js)
+    // Kyle: "On our curated table, for now just have one row per given model quant ... preliminary rows that are mixed
+    // composites of our existing data, weighted as best we can. These will stand in lieu of and be superceded by official
+    // runs when we have them." #results/curated, a page of its own like a comparison; the public site shares it.
+    let curatedSuperseded = false;   // also list the preliminary rows that official rows superseded
+    function openCurated(fromHistory) {
+        if (!fromHistory && NAV) { routeTo({ tab: 'models', curated: true }); return; }
+        if (!fromHistory) {
+            try { history.pushState({ tab: 'tab-models', curated: true }, '', '#results/leaderboard'); }
+            catch { /* history is unavailable in some embedded views; navigation still works */ }
+        }
+        const route = NAV && NAV.current();
+        clearError();
+        hidePopover(true);
+        if (catalogStale()) {
+            const cold = catalog ? null : coldPanel('Loading the leaderboard');
+            refreshCatalog(false, cold && cold.onProgress).then(async () => {
+                if (cold && catalog) { cold.panel.start('draw'); await nextPaint(); }
+                if (!NAV || NAV.current() === route) { if (catalog) drawCurated(); else { detailEl.innerHTML = ''; showOverview(); } }
+            });
+            return;
+        }
+        drawCurated();
+    }
+    function curatedBack() {
+        if (NAV) { NAV.up('#results'); return; }
+        // the public site opens Results on the Leaderboard (Kyle 11-23): the Solve map is a page of its own there
+        if (PUBLIC) {
+            try { history.pushState({ tab: 'tab-models', solvemap: true }, '', '#results/solve-map'); } catch { /* embedded view */ }
+            shownCurated = false; dropPageCharts(); showOverview(); return;
+        }
+        if (history.state && history.state.curated && !history.state.cold) { history.back(); return; }
+        // opened from a link (no entry of ours beneath it): show the overview, and drop the link from the address bar
+        try { history.replaceState(null, '', location.pathname + location.search); } catch { /* embedded view */ }
+        shownCurated = false; dropPageCharts(); showOverview();
+    }
+    function drawCurated() {
+        overviewEl.classList.add('hidden');
+        detailEl.classList.remove('hidden');
+        dropPageCharts();
+        shownTask = null; shownModel = null; shownCompare = null; shownCurated = true;
+        const B = curatedBoard(rawCatalog || catalog);
+        const day = (ms) => (ms ? new Date(ms).toISOString().slice(0, 10) : '?');
+        const n1 = (v) => (v == null ? '—' : v.toFixed(1));
+        const anyOfficial = B.rows.some((r) => r.kind === 'official');
+        const list = [];
+        for (const r of B.rows) { list.push(r); if (curatedSuperseded && r.superseded) list.push({ ...r.superseded, historyOf: r.label }); }
+        // how sure each row's place is (2026-11-24, Kyle: "The leaderboard needs a confidence percent"; curated.js curatedConfidence):
+        // from the server's bootstrap of this board's own fit (the catalog's strengthBootstrap.leaderboard), else the rows' ranges
+        const lbBoot = ((rawCatalog || catalog).strengthBootstrap || {}).leaderboard || null;
+        const conf = curatedConfidence(list, { boot: lbBoot }), confOf = (r) => conf[list.indexOf(r)] || {};
+        const pct = (p) => `${Math.round(p * 100)}%`;
+        const confTitle = (r) => { const c = confOf(r); return confidenceText(c, c.next ? c.next.label : null, { rows: B.rows.length, boot: lbBoot }); };
+        const isTop = (r) => !r.historyOf && B.rows.indexOf(r) === 0;
+        const badge = (r) => (r.kind === 'official'
+            ? `<span class="ml-1 px-1 py-0.5 rounded text-[9px] font-semibold bg-green-900/60 text-green-200" title="official: one exact quality config on official set ${esc(r.setId)}, every problem at its attempts">OFFICIAL · ${esc(r.setId)}</span>`
+            : `<span class="ml-1 px-1 py-0.5 rounded text-[9px] font-semibold bg-amber-900/60 text-amber-200" title="a preliminary composite of every run so far; a complete official entry will supersede it">${r.historyOf ? 'SUPERSEDED · ' : ''}PRELIMINARY · composite</span>`
+              + (r.official && !r.historyOf ? `<span class="ml-1 px-1 py-0.5 rounded text-[9px] font-semibold bg-green-900/60 text-green-200" title="${esc(r.official.label)}: ${r.official.leveraged} attempts leveraged from earlier runs, ${r.official.fresh} run fresh">official in progress (${r.official.counted}/${r.official.needed})</span>` : ''));
+        // a Strata config's cards lead its (truncated, 15rem) line: a two-card number is visibly two cards (2026-11-24)
+        const cardsLead = (sp) => (sp && 'cards' in sp ? `<span class="text-gray-400">${sp.cards == null ? 'cards not known' : `${sp.cards} card${sp.cards === 1 ? '' : 's'}`}</span> · ` : '');
+        const speedCell = (r) => (r.speed
+            ? `<span class="font-mono">${n1(r.speed.genTps)}</span> <span class="text-gray-500">t/s @${esc(r.speed.band)}</span><div class="text-[10px] text-gray-500 truncate" style="max-width:15rem" title="${esc(r.speedNote + ': ' + r.speed.config + ' (' + r.speed.model + ', ' + r.speed.n + ' requests)')}">${cardsLead(r.speed)}${esc(r.speed.config)}</div>`
+            : '<span class="text-gray-600" title="no single serving config has enough logged requests">—</span>');
+        const mixLine = (r) => {
+            const m = r.mix;
+            const bits = [m.configs + ' config' + (m.configs === 1 ? '' : 's'), m.engines.length ? m.engines.length + ' engine build' + (m.engines.length === 1 ? '' : 's') : null,
+                m.contexts.length ? m.contexts.join(' / ') : null, m.caps.length ? m.caps.join(' / ') : null, m.from ? `${day(m.from)} → ${day(m.to)}` : null].filter(Boolean);
+            return bits.join(' · ');
+        };
+        // the ONE config a row shows (Kyle 11-23: "only one config per model"), and where the others are
+        const configLine = (r) => {
+            const c = r.config || {};
+            const lbl = c.label || (r.provider === 'cloud' ? 'default effort' : '');
+            const why = r.chosenBy === 'official' ? 'the official entry\'s config' : 'the config with the most problems';
+            const others = r.otherConfigs ? ` · ${r.otherConfigs} other config${r.otherConfigs === 1 ? '' : 's'}` : '';
+            return `<div class="text-[10px] text-gray-500 truncate" style="max-width:24rem" title="${esc(why + ': ' + lbl + (r.otherConfigs ? '; the other configs are on the Solve map and the model\'s page' : ''))}">${esc(lbl)}${esc(others)}${r.modelKey ? ` · <a href="#results/${encodeURIComponent(r.modelKey)}" class="text-sky-400 hover:underline" data-curated-model="${esc(r.modelKey)}">model page</a>` : ''}</div>`;
+        };
+        // which attempts of an official entry were leveraged and which run fresh, and when (Kyle 11-22: label them; the older
+        // ones predate the 11-21 harness changes)
+        const officialLine = (e) => {
+            const bits = [`${fmtN(e.counted)}/${fmtN(e.needed)} counted (the earliest ${B.set ? B.set.attempts : '?'} per problem, cap judged at ${B.set ? Math.round(B.set.cap_s / 60) : 120} min)`,
+                `${fmtN(e.leveraged)} leveraged from earlier runs`, `${fmtN(e.fresh)} run fresh for ${esc(e.set)}`];
+            if (e.from) bits.push(`${day(Date.parse(e.from))} → ${day(Date.parse(e.to))}`);
+            if (e.predates) bits.push(`${fmtN(e.predates)} predate ${esc((B.set && B.set.harness_change) || 'the harness changes')}${B.set && B.set.harness_change_at ? ' (' + day(Date.parse(B.set.harness_change_at)) + ')' : ''}`);
+            if (e.atCap) bits.push(`${fmtN(e.atCap)} counted as fails at the cap (ran longer under a 3 h cap)`);
+            return bits.join(' · ');
+        };
+        // COMPOSITES BY BUGS FIXED (2026-11-25, curated.js curatedCredit): each composite of the row, "23/27 bugs over 3 attempts (9/9, 8/9, 6/9)"
+        const compositesLine = (cs) => (cs || []).map((x) => `${esc(x.id)}: ${esc(bugsText(x))}`).join('; ');
+        const entryComposites = (e) => compositesOf(Object.entries((e && e.problems) || {}).filter(([, x]) => x && x.attempts > 0));
+        const detailHtml = (r) => {
+            const m = r.mix;
+            const li = (k, v) => (v ? `<div><span class="text-gray-500">${esc(k)}:</span> ${v}</div>` : '');
+            return `<div class="text-[11px] text-gray-300 space-y-0.5 py-1">
+              ${r.kind === 'official' ? li('official score', `${(r.setScore * 100).toFixed(0)}% of ${esc(r.setId)}'s ${fmtN(r.official.needed)} attempts (${r.setProblems} problems x ${B.set ? B.set.attempts : '?'}; an attempt on a composite task counts its share of bugs fixed)`) : ''}
+              ${r.official && !r.historyOf ? li(r.kind === 'official' ? 'official attempts' : 'official in progress', officialLine(r.official)) : ''}
+              ${r.official && !r.historyOf ? li(r.kind === 'official' ? 'official composite tasks (bugs fixed)' : 'official composite tasks so far (bugs fixed)', compositesLine(entryComposites(r.official))) : ''}
+              ${r.kind !== 'official' ? li('composite tasks (bugs fixed: each counts its share)', compositesLine(r.composites)) : ''}
+              ${r.superseded ? li('preliminary (superseded)', `strength ${n1(r.superseded.strength)} on ${r.superseded.problems} problems, without the official runs`) : ''}
+              ${li('config', esc(((r.config && r.config.label) || '') + (r.chosenBy === 'official' ? ' (its official entry\'s)' : ' (the most problems)')))}
+              ${li('catalog models in it', esc(m.models.join(', ')))}
+              ${li('engines', esc(m.engines.join(', ')))}
+              ${li('contexts', esc(m.contexts.join(', ')))}
+              ${li('time caps', esc(m.caps.join(', ')))}
+              ${li('runners', esc(m.runners.join(', ')))}
+              ${li('ran', m.from ? `${day(m.from)} → ${day(m.to)}` : '')}
+              ${li('deployment variants pooled', esc(r.deploy.join(', ')))}
+              ${li('left out', esc(r.left.map((x) => `${x.model} (${x.why})`).join('; ')))}
+              ${li('speed', esc(r.speedNote))}
+              <div class="flex flex-wrap gap-1 pt-1">${r.modelKeys.map((k) => `<button type="button" class="btn btn-sm" data-curated-model="${esc(k)}">${esc(((catalog.models || []).find((x) => x.key === k) || {}).display || k)} →</button>`).join('')}</div>
+            </div>`;
+        };
+        // phone width (2026-11-24, ui/shared/curated.js curatedNarrowItemHtml): short badges, one line of facts, the rest on tap
+        const badgeShort = (r) => (r.kind === 'official'
+            ? `<span class="ml-1 px-1 py-0.5 rounded text-[9px] font-semibold bg-green-900/60 text-green-200" title="official: one exact quality config on official set ${esc(r.setId)}">OFFICIAL</span>`
+            : `<span class="ml-1 px-1 py-0.5 rounded text-[9px] font-semibold bg-amber-900/60 text-amber-200" title="a preliminary composite of every run so far; a complete official entry will supersede it">${r.historyOf ? 'SUPERSEDED' : 'PRELIMINARY'}</span>`
+              + (r.official && !r.historyOf ? `<span class="ml-1 px-1 py-0.5 rounded text-[9px] font-semibold bg-green-900/60 text-green-200" title="${esc(r.official.label)}">official ${r.official.counted}/${r.official.needed}</span>` : ''));
+        const facts = (r) => [`${r.problems}/${r.kind === 'official' ? r.setProblems : B.total} problems`,
+            r.coverage != null ? `${Math.round(r.coverage * 100)}% tested` : null,
+            r.speed ? `${n1(r.speed.genTps)} t/s @${esc(r.speed.band)}` : null].filter(Boolean).join(' · ');
+        const narrowConf = (r) => {
+            const c = confOf(r);
+            return (c.ahead != null ? `<div class="text-[10px] text-gray-400 whitespace-nowrap" title="${esc(confTitle(r))}">ahead ${pct(c.ahead)}</div>` : '')
+                + (isTop(r) && c.first != null ? `<div class="text-[10px] text-gray-400 whitespace-nowrap" title="${esc(confTitle(r))}">#1 ${pct(c.first)}</div>` : '');
+        };
+        const narrowDetail = (r) => `${confTitle(r) ? `<div class="text-[11px] text-gray-300 pt-1">${esc(confTitle(r))}</div>` : ''}<div class="text-[10px] text-gray-400 pt-1">${esc(mixLine(r))}</div>${r.speed ? `<div class="text-[10px] text-gray-500 break-words">speed: ${esc(r.speed.config)}</div>` : ''}${detailHtml(r)}`;
+        const wide = typeof window === 'undefined' || !window.matchMedia || window.matchMedia(`(min-width: ${CURATED_NARROW_PX}px)`).matches;
+        detailEl.innerHTML = `
+          <style>${CURATED_LAYOUT_CSS}</style>
+          <div id="cu-board" class="space-y-3 max-w-[1600px] mx-auto">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-[20px] font-semibold tracking-tight text-white">Leaderboard</h2>
+              <button id="cu-back" class="btn btn-sm" title="every config of every model, problem by problem">Solve map →</button>
+              <span class="stat-chip"><b>${fmtN(B.rows.length)}</b> models, one config each</span>
+              <span class="stat-chip"><b>${fmtN(B.total)}</b> problems a row can hold</span>
+              ${B.set ? `<span class="stat-chip">official set <b>${esc(B.set.id)}</b>: ${fmtN(B.set.problems.length)} problems${B.set.harness ? ' · ' + esc(B.set.harness) : ''}</span>` : '<span class="stat-chip">no official set yet: every row is preliminary</span>'}
+              ${B.drafts.map((d) => `<span class="stat-chip" title="${esc(d.note || '')}">draft set <b>${esc(d.id)}</b>: ${fmtN(d.problems)} problems (not official yet)</span>`).join('')}
+            </div>
+            <details class="cu-how text-xs text-gray-400 max-w-3xl" ${wide ? 'open' : ''}><summary>how this table works</summary><div class="mt-1">${esc(B.method)} An official row (one exact config on the current official set) supersedes its model's preliminary row. Tap a row for its details.</div></details>
+            <div class="text-[11px] text-gray-500 max-w-3xl" data-cu-bootnote>${esc(curatedBootStatus(lbBoot, conf))}</div>
+            ${anyOfficial ? `<label class="text-xs text-gray-400 flex items-center gap-1.5"><input id="cu-superseded" type="checkbox" ${curatedSuperseded ? 'checked' : ''}> also list the preliminary rows official runs superseded</label>` : ''}
+            <div class="cu-narrow card" style="padding:4px 10px">${list.map((r, i) => curatedNarrowItemHtml(r, i, {
+                rank: r.historyOf ? '' : B.rows.indexOf(r) + 1, esc, n1, badge: badgeShort, configLine, facts, detail: narrowDetail, conf: narrowConf })).join('')}</div>
+            <div class="cu-wide card overflow-x-auto">
+              <table class="w-full text-xs">
+                <thead><tr class="text-left text-gray-400 border-b border-gray-800">
+                  <th class="px-2 py-1.5">#</th><th class="px-2 py-1.5" title="one row per model; the config it shows is beneath the name (its official entry's, else the one with the most problems); the other configs are on the Solve map and the model's page">model · config</th>
+                  <th class="px-2 py-1.5" title="difficulty-adjusted strength /100 (the Results page's 2PL fit over these rows), its 95% range beneath: per end the wider of the fit's own range and how far the row moves when the table is refitted on redrawn problems">strength /100</th>
+                  <th class="px-2 py-1.5" title="how sure its place is: how often this row comes out above the next one when the whole table is refitted on redrawn problems (all rows together; a thin row's own range added); the top row also its chance of being #1. Repeats chosen after seeing a result are not accounted for.">ahead of next</th>
+                  <th class="px-2 py-1.5" title="share of the corpus's difficulty points this row has results on">tested</th>
+                  <th class="px-2 py-1.5" title="problems with a scored result / problems a row can hold; attempts over all of them">problems</th>
+                  <th class="px-2 py-1.5" title="the mean over its problems of each problem's pass rate (each problem once; a composite task at its share of bugs fixed) -- NOT comparable across rows that ran different problems; the strength is">raw pass rate</th>
+                  <th class="px-2 py-1.5" title="never pooled: one serving config's own requests, named">speed (one config)</th>
+                  <th class="px-2 py-1.5">mixes</th>
+                </tr></thead>
+                <tbody>${list.map((r, i) => `
+                  <tr class="border-b border-gray-800/60 hover:bg-gray-800/50 cursor-pointer ${r.historyOf ? 'opacity-60' : ''}" data-curated-row="${i}">
+                    <td class="px-2 py-1.5 text-gray-500">${r.historyOf ? '' : B.rows.indexOf(r) + 1}</td>
+                    <td class="px-2 py-1.5"><span class="text-gray-100 font-medium">${esc(r.label)}</span>${badge(r)}${configLine(r)}</td>
+                    <td class="px-2 py-1.5" data-cu-strength${r.lo != null ? ` title="${esc(curatedRangeNote(r))}"` : ''}><b class="font-mono text-gray-100">${n1(r.strength)}</b><div class="text-[10px] text-gray-500 font-mono whitespace-nowrap">${r.lo != null ? `${n1(r.lo)}–${n1(r.hi)}` : ''}</div></td>
+                    <td class="px-2 py-1.5 font-mono" data-cu-conf title="${esc(confTitle(r))}">${confOf(r).ahead != null ? pct(confOf(r).ahead) : '—'}${isTop(r) && confOf(r).first != null ? `<div class="text-[10px] text-gray-500 whitespace-nowrap">#1: ${pct(confOf(r).first)}</div>` : ''}</td>
+                    <td class="px-2 py-1.5 font-mono">${r.coverage != null ? Math.round(r.coverage * 100) + '%' : '—'}</td>
+                    <td class="px-2 py-1.5 font-mono">${r.problems}/${r.kind === 'official' ? r.setProblems : B.total}<div class="text-[10px] text-gray-500">${fmtN(r.attempts)} attempts</div></td>
+                    <td class="px-2 py-1.5 font-mono">${r.rawRate != null ? Math.round(r.rawRate * 100) + '%' : '—'}</td>
+                    <td class="px-2 py-1.5">${speedCell(r)}</td>
+                    <td class="px-2 py-1.5 text-[10px] text-gray-400" style="min-width:13rem">${esc(mixLine(r))}</td>
+                  </tr>
+                  <tr class="hidden" data-curated-detail="${i}"><td></td><td colspan="8">${detailHtml(r)}</td></tr>`).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>`;
+        detailEl.querySelector('#cu-back').addEventListener('click', curatedBack);
+        const sup = detailEl.querySelector('#cu-superseded');
+        if (sup) sup.addEventListener('change', () => { curatedSuperseded = sup.checked; drawCurated(); });
+        detailEl.querySelectorAll('[data-curated-row]').forEach((tr) => tr.addEventListener('click', () => {
+            const d = detailEl.querySelector(`[data-curated-detail="${tr.dataset.curatedRow}"]`);
+            if (d) d.classList.toggle('hidden');
+        }));
+        detailEl.querySelectorAll('[data-curated-nrow]').forEach((el) => el.addEventListener('click', (e) => {
+            if (e.target.closest && e.target.closest('a, button, input, [data-curated-ndetail]')) return;   // links, and taps inside the open details
+            const d = detailEl.querySelector(`[data-curated-ndetail="${el.dataset.curatedNrow}"]`);
+            if (d) d.classList.toggle('hidden');
+        }));
+        detailEl.querySelectorAll('[data-curated-model]').forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openModel(b.dataset.curatedModel); }));
+        if (PUBLIC) { const h = document.querySelector('.site-head'); try { window.scrollTo(0, Math.max(0, detailEl.getBoundingClientRect().top + window.scrollY - (h ? h.offsetHeight : 0) - 12)); } catch { /* no window scroll */ } }
+        else view.scrollTop = 0;
+    }
     function openTask(id, fromHistory) {
         if (PUBLIC) return;   // task pages show task content: never on the public site
         if (!fromHistory && NAV) { routeTo({ tab: 'models', task: id }); return; }
@@ -1825,7 +2032,7 @@ function init() {
         overviewEl.classList.add('hidden');
         detailEl.classList.remove('hidden');
         dropPageCharts();
-        shownTask = id; shownModel = null; shownCompare = null;
+        shownTask = id; shownModel = null; shownCurated = false; shownCompare = null;
         renderTask(detailEl, {
             id, catalog, groups: CG.qG, adj: CG.adj, rows: chartRows, highlight: rowHit,
             // the overview's Rows toggle follows this one: it is drawn again when next shown
@@ -1834,6 +2041,8 @@ function init() {
             openModel: (k) => openModel(k),
             openTask: (t) => { if (t !== id) openTask(t); },
             onBack: () => { if (NAV) NAV.up('#results'); else if (history.state && history.state.task) history.back(); else { shownTask = null; dropPageCharts(); showOverview(); } },
+            // one run of it (dir + result file) in Live, as a model page's report card opens one (openBattery); Back returns here
+            openRun: NAV ? (dir, task) => routeTo({ tab: 'bench', sub: 'codebench', view: 'live', dir, task }) : null,
         });
         view.scrollTop = 0;   // #models-view is the scroller; a tap far down the grid would open the page mid-way
     }
@@ -1953,7 +2162,7 @@ function init() {
         overviewEl.classList.add('hidden');
         detailEl.classList.remove('hidden');
         dropPageCharts();
-        shownTask = null; shownModel = null; shownCompare = idA + '\n' + idB;
+        shownTask = null; shownModel = null; shownCurated = false; shownCompare = idA + '\n' + idB;
         const onBack = () => {
             if (compareRouted()) { NAV.up('#results'); return; }
             if (!NAV && history.state && Array.isArray(history.state.compare) && !history.state.cold) { history.back(); return; }
@@ -2011,7 +2220,7 @@ function init() {
             if (flip) cells.reverse();
             return `<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1 border-t border-gray-800/60">
                 <span class="min-w-0">${taskName(x.id)} <span class="text-[10px] text-gray-500 whitespace-nowrap">${esc(diffText(x.id))}</span></span>
-                <span class="ml-auto inline-flex items-center gap-1 whitespace-nowrap">${cells.map(([i, o]) => `${tag(i)} ${oChip(o)}${answeredChip(((i ? B : A).tasks[x.id] || {}).answered)}${overflowChip(((i ? B : A).tasks[x.id] || {}).overflowed, ((i ? B : A).tasks[x.id] || {}).passes)}${o ? '' : unfinishedChip(((i ? B : A).unfinished || {})[x.id])}`).join('<span class="text-gray-600 px-0.5">·</span>')}</span></div>`;
+                <span class="ml-auto inline-flex items-center gap-1 whitespace-nowrap">${cells.map(([i, o]) => `${tag(i)} ${oChip(o)}${answeredChip(((i ? B : A).tasks[x.id] || {}).answered)}${overflowChip(((i ? B : A).tasks[x.id] || {}).overflowed, ((i ? B : A).tasks[x.id] || {}).passes)}${condChip((i ? B : A).tasks[x.id])}${o ? '' : unfinishedChip(((i ? B : A).unfinished || {})[x.id])}`).join('<span class="text-gray-600 px-0.5">·</span>')}</span></div>`;
         };
         const listOf = (items, flip, empty) => (items.length ? items.map((x) => itemRow(x, flip)).join('') : `<div class="text-[11px] text-gray-600 py-1.5 border-t border-gray-800/60">${empty}</div>`);
         const subhead = (t) => `<div class="text-[10px] uppercase tracking-wider text-gray-500 mt-3" style="margin-bottom:0.15rem">${t}</div>`;
@@ -2139,8 +2348,10 @@ function init() {
         const bandTable = cmp.bands.length ? `<div class="overflow-x-auto"><table class="w-full text-xs">${groupHead('difficulty')}<tbody>${groupRows(cmp.bands, (g) => BAND[g.key])}</tbody></table></div>`
             : '<div class="text-[11px] text-gray-600">Fewer than three shared tasks: nothing to split.</div>';
         const famTable = cmp.families.length ? `<div class="overflow-x-auto"><table class="w-full text-xs">${groupHead('family', true)}<tbody>${groupRows(cmp.families, (g) => `<span class="font-mono">${esc(g.key)}</span>`, true)}</tbody></table></div>` : '';
+        // a composite's bugs fixed beside its outcome (2026-11-25): "23/27 bugs" (the runs in the hover); the Leaderboard's credit for it
+        const bugsSub = (t) => (t && t.bugs && t.bugs.of > 0 ? ` <span class="text-[10px] font-mono text-gray-400" title="${esc(bugsText(t.bugs))}">${t.bugs.fixed}/${t.bugs.of} bugs</span>` : '');
         const compTable = cmp.composites.length ? `<div class="overflow-x-auto"><table class="w-full text-xs"><thead><tr>${th('composite task', null, true)}${th('difficulty', null, true)}${th(TAG[0], null, true)}${th(TAG[1], null, true)}</tr></thead><tbody>
-              ${cmp.composites.map((x) => `<tr class="border-t border-gray-800/60"><td class="px-2 py-1">${taskName(x.id)}</td><td class="px-2 py-1 text-[11px] text-gray-500 whitespace-nowrap">${esc(diffText(x.id))}</td><td class="px-2 py-1 whitespace-nowrap">${oChip(x.a)}</td><td class="px-2 py-1 whitespace-nowrap">${oChip(x.b)}</td></tr>`).join('')}</tbody></table></div>`
+              ${cmp.composites.map((x) => `<tr class="border-t border-gray-800/60"><td class="px-2 py-1">${taskName(x.id)}</td><td class="px-2 py-1 text-[11px] text-gray-500 whitespace-nowrap">${esc(diffText(x.id))}</td><td class="px-2 py-1 whitespace-nowrap">${oChip(x.a)}${bugsSub(A.tasks[x.id])}</td><td class="px-2 py-1 whitespace-nowrap">${oChip(x.b)}${bugsSub(B.tasks[x.id])}</td></tr>`).join('')}</tbody></table></div>`
             : '<div class="text-[11px] text-gray-600">Neither row has run a composite task.</div>';
         // Plain statements, each one a count the tables above show. A fact is WON by one side; it is that side's strength
         // and, said the other way round, the other side's weak spot. Thresholds: a family needs 3 shared tasks and a lead
@@ -2372,7 +2583,7 @@ function init() {
                 const x = { id: task, a: taskOutcome(A.tasks[task]), b: taskOutcome(B.tasks[task]) };
                 showPopover(ev ? ev.clientX : 200, ev ? ev.clientY : 200,
                     `<div class="text-xs font-semibold text-gray-100 font-mono break-all">${esc(task)}</div><div class="text-gray-500">${esc(diffText(task))} by difficulty${meta[task] && meta[task].repo ? ' · ' + esc(meta[task].repo) : ''}</div>`
-                    + `<div class="mt-1.5">${who(0)}: ${oChip(x.a)}${answeredChip((A.tasks[task] || {}).answered)}${overflowChip((A.tasks[task] || {}).overflowed, (A.tasks[task] || {}).passes)}</div><div class="mt-1">${who(1)}: ${oChip(x.b)}${answeredChip((B.tasks[task] || {}).answered)}${overflowChip((B.tasks[task] || {}).overflowed, (B.tasks[task] || {}).passes)}</div>`,
+                    + `<div class="mt-1.5">${who(0)}: ${oChip(x.a)}${answeredChip((A.tasks[task] || {}).answered)}${overflowChip((A.tasks[task] || {}).overflowed, (A.tasks[task] || {}).passes)}${condChip(A.tasks[task])}</div><div class="mt-1">${who(1)}: ${oChip(x.b)}${answeredChip((B.tasks[task] || {}).answered)}${overflowChip((B.tasks[task] || {}).overflowed, (B.tasks[task] || {}).passes)}${condChip(B.tasks[task])}</div>`,
                     { pin: true, actions: PUBLIC ? [] : [{ label: 'Task page →', onClick: () => openTask(task) }] });
             } });
         }
@@ -2392,7 +2603,7 @@ function init() {
         overviewEl.classList.add('hidden');
         detailEl.classList.remove('hidden');
         dropPageCharts();
-        shownTask = null; shownModel = null; shownCompare = ids.join('\n');
+        shownTask = null; shownModel = null; shownCurated = false; shownCompare = ids.join('\n');
         const N = ids.length;
         const S = ids.map(compareSide);
         const TAG = ids.map((_, i) => compareTag(i));
@@ -2439,7 +2650,7 @@ function init() {
         // one task: its name, where it sits by difficulty, and every row's cell (they wrap at phone width)
         const itemRow = (x) => `<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1 border-t border-gray-800/60">
                 <span class="min-w-0">${taskName(x.id)} <span class="text-[10px] text-gray-500 whitespace-nowrap">${esc(diffText(x.id))}</span></span>
-                <span class="ml-auto inline-flex flex-wrap items-center gap-1">${x.o.map((o, i) => `<span class="whitespace-nowrap">${tag(i)} ${oChip(o)}${answeredChip((S[i].tasks[x.id] || {}).answered)}${overflowChip((S[i].tasks[x.id] || {}).overflowed, (S[i].tasks[x.id] || {}).passes)}${o ? '' : unfinishedChip((S[i].unfinished || {})[x.id])}</span>`).join('<span class="text-gray-600 px-0.5">·</span>')}</span></div>`;
+                <span class="ml-auto inline-flex flex-wrap items-center gap-1">${x.o.map((o, i) => `<span class="whitespace-nowrap">${tag(i)} ${oChip(o)}${answeredChip((S[i].tasks[x.id] || {}).answered)}${overflowChip((S[i].tasks[x.id] || {}).overflowed, (S[i].tasks[x.id] || {}).passes)}${condChip(S[i].tasks[x.id])}${o ? '' : unfinishedChip((S[i].unfinished || {})[x.id])}</span>`).join('<span class="text-gray-600 px-0.5">·</span>')}</span></div>`;
         const listOf = (items, empty) => (items.length ? items.map(itemRow).join('') : `<div class="text-[11px] text-gray-600 py-1.5 border-t border-gray-800/60">${empty}</div>`);
         const fold = (summary, items, empty) => `<details class="how" ${items.length && items.length <= 8 ? 'open' : ''}><summary><span>${summary} <span class="text-gray-500">· ${plural(items.length, 'task')}</span></span></summary>
               <div class="how-body">${listOf(items, empty)}</div></details>`;
@@ -2617,7 +2828,7 @@ function init() {
             taskGrid('mc-grid', rows, sh.ids, null, { order: sh.ids, publicSite: PUBLIC, onCell: (task, r, ev) => {
                 showPopover(ev ? ev.clientX : 200, ev ? ev.clientY : 200,
                     `<div class="text-xs font-semibold text-gray-100 font-mono break-all">${esc(task)}</div><div class="text-gray-500">${esc(diffText(task))} by difficulty${meta[task] && meta[task].repo ? ' · ' + esc(meta[task].repo) : ''}</div>`
-                    + S.map((x, i) => `<div class="mt-1">${who(i)}: ${oChip(taskOutcome(x.tasks[task]))}${answeredChip((x.tasks[task] || {}).answered)}${overflowChip((x.tasks[task] || {}).overflowed, (x.tasks[task] || {}).passes)}</div>`).join(''),
+                    + S.map((x, i) => `<div class="mt-1">${who(i)}: ${oChip(taskOutcome(x.tasks[task]))}${answeredChip((x.tasks[task] || {}).answered)}${overflowChip((x.tasks[task] || {}).overflowed, (x.tasks[task] || {}).passes)}${condChip(x.tasks[task])}</div>`).join(''),
                     { pin: true, actions: PUBLIC ? [] : [{ label: 'Task page →', onClick: () => openTask(task) }] });
             } });
         }
@@ -2635,12 +2846,13 @@ function init() {
         const paged = !detailEl.classList.contains('hidden');
         if (r.task) { if (fresh || !paged || shownTask !== r.task) openTask(r.task, true); return; }
         if (r.compare) { if (fresh || !paged || shownCompare !== r.compare.join('\n')) openCompare(r.compare, true); return; }
+        if (r.curated) { if (fresh || !paged || !shownCurated) openCurated(true); return; }
         if (r.model) {
             if (fresh || !paged || !shownModel || shownModel.key !== r.model) { detailCtx.view = r.view; openModel(r.model, true); }
             else if (shownModel.ctx.view !== r.view) shownModel.ctx.setView(r.view);
             return;
         }
-        if (paged) { shownTask = null; shownModel = null; shownCompare = null; dropPageCharts(); showOverview(); }
+        if (paged) { shownTask = null; shownModel = null; shownCompare = null; shownCurated = false; dropPageCharts(); showOverview(); }
         if (fresh) load(catalogStale());
     }
     window.addEventListener('models:open', (e) => { if (e.detail && e.detail.key) openModel(e.detail.key); });
@@ -2654,9 +2866,14 @@ function init() {
     // #results/task/<id> is a task page; any other #results/<key> is a model (a key's own "/" is encoded).
     // #results/compare/<a>/<b> is a compare page (two ids, each one's own "/" encoded). Every one of them also as
     // #models/... (the tab's name until 2026-10-22): public links like /results#models/compare/a/b must keep working.
+    // #results/curated (2026-11-22): the curated board, before any reading as a model key
+    const hashCurated = /^#(?:results|models)\/(?:curated|leaderboard)\/?$/.test(location.hash);
+    // #results/solve-map (2026-11-23): the overview by name -- the public site's Results opens on the Leaderboard otherwise
+    const hashSolveMap = /^#(?:results|models)\/solve-map\/?$/.test(location.hash);
+    const hashBare = !location.hash || /^#(?:results|models)\/?$/.test(location.hash);
     const hashTask = (/^#(?:results|models)\/task\/(.+)$/.exec(location.hash) || [])[1];
     const hashCmp = hashTask ? null : /^#(?:results|models)\/compare\/([^/]+)\/([^/].*)$/.exec(location.hash);
-    const hashKey = hashTask || hashCmp ? null : (/^#(?:results|models)\/(.+)$/.exec(location.hash) || [])[1];
+    const hashKey = hashTask || hashCmp || hashCurated || hashSolveMap ? null : (/^#(?:results|models)\/(.+)$/.exec(location.hash) || [])[1];
     const unhash = (x) => { try { return decodeURIComponent(x); } catch { return x; } };
     const openHashCompare = () => {
         if (!catalog) return;
@@ -2667,15 +2884,32 @@ function init() {
         try { history.replaceState({ tab: 'tab-models', compare: ids, cold: true }, ''); } catch { /* history is unavailable in some embedded views */ }
         openCompare(ids, true);
     };
+    // A model link (2026-11-19: the public home page's shortlist links /results#results/<key>): the public site opens that
+    // model's page too. Stamped cold, as a compare link is, so Back from it leaves for where the reader came from and the
+    // page's own "all models" button shows the overview.
+    const openHashModel = () => {
+        if (!catalog) return;
+        const key = unhash(hashKey);
+        try { history.replaceState({ tab: 'tab-models', model: key, cold: true }, ''); } catch { /* history is unavailable in some embedded views */ }
+        openModel(key, true);
+    };
+    // a curated-board link (the public site: /results#results/curated): stamped cold, like a model link
+    const openHashCurated = () => {
+        if (!catalog) return;
+        try { history.replaceState({ tab: 'tab-models', curated: true, cold: true }, ''); } catch { /* history is unavailable in some embedded views */ }
+        openCurated(true);
+    };
     setTimeout(() => {
         if (NAV) { NAV.on(showRoute); return; }   // the router tells a late handler the route the page opened on
-        // the public site shows this view from the start: a compare link is the one page it reopens from the hash
-        if (!view.classList.contains('hidden')) { const p = load(false); if (hashCmp) p.then(openHashCompare); }
+        // the public site shows this view from the start: a compare link or a model link is a page it reopens from the hash
+        // Kyle 11-23: the public Results opens on the Leaderboard; the Solve map is the secondary view (#results/solve-map)
+        if (!view.classList.contains('hidden')) { const p = load(false); if (hashCmp) p.then(openHashCompare); else if (hashCurated || (PUBLIC && hashBare)) p.then(openHashCurated); else if (hashKey) p.then(openHashModel); }
         else if (/^#(?:results|models)(\/|$)/.test(location.hash)) {
             btn.click();
             if (hashKey) load(false).then(() => openModel(decodeURIComponent(hashKey)));
             else if (hashTask) load(false).then(() => { if (catalog) openTask(decodeURIComponent(hashTask)); });
             else if (hashCmp) load(false).then(openHashCompare);
+            else if (hashCurated) load(false).then(openHashCurated);
         }
     }, 0);
 
@@ -2685,8 +2919,9 @@ function init() {
         const st = e.state || {};
         if (st.task) { if (detailEl.classList.contains('hidden') || shownTask !== st.task) openTask(st.task, true); return; }
         if (Array.isArray(st.compare)) { if (detailEl.classList.contains('hidden') || shownCompare !== st.compare.join('\n')) openCompare(st.compare, true); return; }
+        if (st.curated) { if (detailEl.classList.contains('hidden') || !shownCurated) openCurated(true); return; }
         if (st.model) { if (detailEl.classList.contains('hidden') || detailCtx.key !== st.model) openModel(st.model, true); return; }
-        if (!detailEl.classList.contains('hidden')) { shownTask = null; shownModel = null; shownCompare = null; dropPageCharts(); showOverview(); }
+        if (!detailEl.classList.contains('hidden')) { shownTask = null; shownModel = null; shownCompare = null; shownCurated = false; dropPageCharts(); showOverview(); }
     });
 }
 

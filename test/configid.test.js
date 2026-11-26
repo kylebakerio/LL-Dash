@@ -166,3 +166,31 @@ test('claimedFor: an EARLIER running item of the same config holds its unfinishe
     const got = ID.claimedFor(id, null, { db, selfItem: 20, selfStarted: '2026-10-15T02:00:00Z' });
     assert.deepStrictEqual(got, { t2: { item: 10, label: 'a' }, t3: { item: 10, label: 'a' } }, 't1 finished, t4 belongs to a later item, t5 to thinking off');
 });
+
+test('scoredIndex: a composite that FINISHED under any cap is scored for the 8 h composite config too; a TIMEOUT or a single-bug task is not (Kyle 2026-11-25)', (t) => {
+    const C = require('../lib/codebench.js');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cid-comp-'));
+    t.after(() => { fs.rmSync(tmp, { recursive: true, force: true }); M.configure({}); C.configure({}); C._resetForTests(); });
+    fs.mkdirSync(path.join(tmp, 'cb', 'results'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'cb', 'tasks', 'multi', 'demo-multi3'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'cb', 'tasks', 'multi', 'demo-multi3', 'task.yaml'), 'id: demo-multi3\nmembers:\n  bug-a:\n  - app/test/a.test.js\n  bug-b:\n  - app/test/b.test.js\n');
+    fs.mkdirSync(path.join(tmp, 'cb', 'tasks', 'multi', 'demo-multi4'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'cb', 'tasks', 'multi', 'demo-multi4', 'task.yaml'), 'id: demo-multi4\nmembers:\n  bug-a:\n  - app/test/a.test.js\n  bug-b:\n  - app/test/b.test.js\n');
+    C.configure({ root: path.join(tmp, 'cb') }); C._resetForTests();
+    const srv = { model_path: Q4, n_ctx: 131072, launch_command: LAUNCH };
+    const bat = (dir, c, rows) => ({ dir, run: { dir, config: c, server: srv, tasks: rows.length }, rows });
+    const bats = [
+        bat('comp3h', cfg({ timeout_s: 10800 }), [{ task: 'demo-multi3', status: 'fail', ran_at: 1, wall_s: 9000 }, { task: 't-3h-slow', status: 'pass', ran_at: 1, wall_s: 9000 }]),
+        bat('comp2h', cfg(), [{ task: 'demo-multi4', status: 'TIMEOUT', ran_at: 1, wall_s: 7200 }]),
+    ];
+    M.configure({
+        paths: { csv: path.join(tmp, 'none.csv'), bestConfigs: path.join(tmp, 'none.md'), benchLog: path.join(tmp, 'none.log'),
+            sweepState: path.join(tmp, 's.json'), codebenchRoot: path.join(tmp, 'cb'), dashboardConfig: path.join(tmp, 'nope.json') },
+        codebench: { listRuns: () => bats.map((b) => b.run), getRun: (dir) => ({ rows: bats.find((b) => b.dir === dir).rows }) },
+        queueLaunch: new Map(), weightsRegistry: { paths: {} },
+    });
+    const index = ID.scoredIndex();
+    const at8h = ID.identityOfSpec(spec({ config: { timeout_s: 28800 } }));
+    assert.deepStrictEqual(Object.keys(ID.scoredFor(at8h, null, index)), ['demo-multi3'], 'the 3 h composite result; not the single-bug task, not the TIMEOUT');
+    assert.deepStrictEqual(Object.keys(ID.scoredFor(ID.identityOfSpec(spec({ config: { timeout_s: 10800 } })), null, index)).sort(), ['demo-multi3', 't-3h-slow'], 'its own cap keeps both');
+});

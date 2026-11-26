@@ -32,7 +32,7 @@ import { toolSummary, createTranscriptView, renderTaskPanel, renderResultDetails
 import { verifyNoteText } from './experiments.js';
 import { mountLiveChat } from '../livechat/index.js';
 import { parseTodos, renderTodosHtml } from '../shared/todos.js';
-import { difficultyBand } from '../shared/leaderboard.js';
+import { difficultyBand, problemId } from '../shared/leaderboard.js';
 
 // The model's own plan -- its latest todo list -- shown OUTSIDE the transcript box, whichever of
 // "last text" / "live chat" is on: the quickest read of how it has framed the problem and where it
@@ -709,8 +709,9 @@ export function createLiveView(root, opts) {
             const cap = c.cap_s || 3600; const pct = Math.min(100, (elapsed / cap) * 100);
             // Colour is the glanceable part; the tick below is the informative part.
             const barCol = pct > 75 ? 'bg-red-500' : (pct > 50 ? 'bg-orange-500' : (pct > 25 ? 'bg-yellow-500' : 'bg-green-600'));
-            // the history of this task's PROBLEM (2026-10-17): at prompt L3 it is `<task>@L3`, never the L2 task's
-            const pkey = (t) => { const l = String((accCtx && accCtx.promptLevel) || (b.config && b.config.prompt_level) || '').split('+')[0].trim().toUpperCase(); return /^L\d+$/.test(l) && l !== 'L2' ? `${t}@${l}` : t; };
+            // the history of this task's PROBLEM (2026-10-17): at prompt L3 it is `<task>@L3`, never the L2 task's; a sequential
+            // run's (2026-11-25, prompt 'L2+seq...') is `<task>@L2+seq`, never the composite's (leaderboard.js problemId)
+            const pkey = (t) => problemId(t, (accCtx && accCtx.promptLevel) || (b.config && b.config.prompt_level) || '');
             const base = (baselines && (baselines[pkey(c.task)] || baselines[pkey(String(c.task).replace(/__r\d+$/, ''))])) || null;
             const baseMed = base && base.wall_s ? base.wall_s.median : null;
             const tickPct = baseMed != null && cap ? Math.min(100, (baseMed / cap) * 100) : null;

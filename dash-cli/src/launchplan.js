@@ -34,8 +34,9 @@ export function isStrataConfig(cfg) {
 // The server's lib/strata.js OVERRIDE_KEYS (test/strataform.test.js holds the
 // two lists equal). 2026-10-17: + pipeline windows, resident budget, the cards
 // (gpu) and their layer split, and the two env switches.
+// 2026-11-21: + projection (lib/projection.js: the refusal-direction control vector, a <base>-esp copy; its own row).
 export const STRATA_OVERRIDE_KEYS = ['maxContext', 'kv', 'kvResident', 'ropeScaling', 'ropeScale', 'spec', 'specMinP',
-  'pipelineWindows', 'residentBudgetGib', 'gpu', 'layerSplit', 'stageTrim', 'kernelCopy', 'temperature', 'topK', 'topP'];
+  'pipelineWindows', 'residentBudgetGib', 'gpu', 'layerSplit', 'stageTrim', 'kernelCopy', 'temperature', 'topK', 'topP', 'projection'];
 
 // Strata profile -> launch body: engine, base file and the overrides only
 // (never rawCommand). Profiles store the sampling temperature as `temp` (the

@@ -297,3 +297,63 @@ test('the child end to end (B = 6): runs niced, its payload is cached, attached 
         assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).fp, done.fp);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---------------------------------------------------------------- the Leaderboard's bootstrap rides on the same child (2026-11-24)
+// Kyle: "Make sure that leaderboard bootstrap idea holds up under scrutiny and reflection. If it makes sense, do it."
+// ui/shared/curated.js curatedBootRun, run by the child after the strength refits, cached in the same file as
+// `leaderboard`, so every catalog carries it as strengthBootstrap.leaderboard.
+test('the child also bootstraps the Leaderboard\'s own fit: cached as `leaderboard`, kept when unchanged, added to a cache that has none', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sboot-lb-'));
+    const file = path.join(dir, 'strength-bootstrap.json');
+    try {
+        // the Leaderboard needs the catalog's task list (its problem filter) and a model family per row
+        const cat = { ...catalog(), allTaskIds: BASES, diagnosticTaskIds: [] };
+        const body = Buffer.from(JSON.stringify({ ...cat, generatedAt: 1 }));
+        const logs = []; let done = null, calls = 0;
+        const mk = (inputs) => SB.createStrengthBoot({ catalog: () => ({ body, inputs }), onDone: (p) => { done = p; calls += 1; }, file, B: 6, minGapMs: 0, firstDelayMs: 0, log: (m) => logs.push(m) });
+        assert.equal(await mk('sig-1').tick(), 'run');
+        assert.ok(done && done.leaderboard, logs.join('\n'));
+        const lb = done.leaderboard;
+        assert.equal(lb.v, 1);
+        assert.equal(lb.B, 6);
+        assert.ok(lb.fp && lb.code && lb.refitCpuMs >= 0);
+        assert.ok(lb.rows.length + lb.thin.length === 8 && lb.rows.length >= 6, `one row per model: ${lb.rows.length} + ${lb.thin.length} thin`);
+        for (const r of lb.rows) { assert.match(r.key, /^config\|local\|m\d\|/); assert.equal(r.d.length, 6); }
+        assert.match(logs[logs.length - 1], /; leaderboard \d+ rows, B 6 --/);
+        // the same payload as the in-process function gives (determinism across processes), and it is its own fingerprint
+        const direct = await SB.runLeaderboardBoot(cat, { B: 6 });
+        assert.deepEqual(direct.rows, lb.rows);
+        assert.equal(direct.fp, lb.fp);
+        assert.deepEqual(await SB.runLeaderboardBoot(cat, { B: 6, prevFp: lb.fp }), { unchanged: true, fp: lb.fp });
+        // every catalog build carries it
+        assert.equal(SB.attach({ models: [] }, file).strengthBootstrap.leaderboard.fp, lb.fp);
+        // new inputs, the same results: neither part is redone, the cache is not rewritten
+        const before = fs.readFileSync(file, 'utf8');
+        assert.equal(await mk('sig-2').tick(), 'run');
+        assert.equal(calls, 1, 'not redone');
+        assert.match(logs[logs.length - 1], /unchanged; leaderboard unchanged/);
+        assert.equal(fs.readFileSync(file, 'utf8'), before);
+        // a cache from before this change (strength rows, no `leaderboard`): the strength part is kept as cached and the
+        // Leaderboard's is added -- the first run after the install
+        const old = JSON.parse(before); delete old.leaderboard;
+        fs.writeFileSync(file, JSON.stringify(old));
+        assert.equal(await mk('sig-3').tick(), 'run');
+        assert.equal(calls, 2);
+        const merged = JSON.parse(fs.readFileSync(file, 'utf8'));
+        assert.deepEqual(merged.rows, old.rows);
+        assert.equal(merged.fp, old.fp);
+        assert.equal(merged.inputs, old.inputs, 'the strength part is the cached one, untouched');
+        assert.deepEqual(merged.leaderboard.rows, lb.rows);
+        assert.match(logs[logs.length - 1], /unchanged; leaderboard \d+ rows, B 6/);
+        // a Leaderboard-only change (an official entry completes: the strength rows do not move) redoes only that part
+        const set = { status: 'current', problems: ['task0', 'task1'], attempts: 1, cap_s: 7200 };
+        const entry = { set: 'official-v1', id: 'e', label: 'e', row: 'local|m0||unknown:', needed: 2, counted: 2, complete: true, problems: { task0: { passes: 1, attempts: 1, fresh: 0 }, task1: { passes: 0, attempts: 1, fresh: 0 } }, score: 0.5, speed: null };
+        const body2 = Buffer.from(JSON.stringify({ ...cat, generatedAt: 2, officialBoard: { current: 'official-v1', sets: { 'official-v1': set }, entries: [entry] } }));
+        const sb4 = SB.createStrengthBoot({ catalog: () => ({ body: body2, inputs: 'sig-4' }), onDone: (p) => { done = p; calls += 1; }, file, B: 6, minGapMs: 0, firstDelayMs: 0, log: (m) => logs.push(m) });
+        assert.equal(await sb4.tick(), 'run');
+        assert.equal(calls, 3, logs[logs.length - 1]);
+        assert.equal(done.fp, old.fp);
+        assert.notEqual(done.leaderboard.fp, lb.fp);
+        assert.ok(done.leaderboard.rows.some((r) => r.key === 'official|local|m0|'), 'the official row has refits of its own');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

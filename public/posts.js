@@ -89,12 +89,23 @@ async function load() {
 }
 
 async function index() {
-    return (await load()).map(({ body, ...p }) => p);
+    const cfg = siteConfig();
+    return (await load()).map(({ body, ...p }) => (writtenByKyle(p.slug, cfg) ? { ...p, byKyle: true } : p));   // the lists mark Kyle's own posts (site.js)
 }
 
 function siteConfig() {
     try { return JSON.parse(fs.readFileSync(SITE_CONFIG, 'utf8')); } catch { return {}; }
 }
+
+// Who wrote a post (2026-11-20, Kyle: "make the 'writings' sections clear that it's summaries I've commissioned you to
+// write"): Claude, on Kyle's commission -- except a post site.config.json names in `postsWrittenByKyle` (slugs). The list
+// lives there, not in a post's front matter, because the editor's save writes only its own fields (lib/postsrepo.js
+// serialize) and would drop the key. Shown under the date line of the post page and the editor preview; site.js says the
+// same above both post lists and marks Kyle's own posts there (index() byKyle).
+const BYLINE_CLAUDE = "Written by Claude (Anthropic's AI model), commissioned by Kyle.";
+const BYLINE_KYLE = 'Written by Kyle.';
+const writtenByKyle = (slug, cfg) => !!slug && Array.isArray(cfg && cfg.postsWrittenByKyle) && cfg.postsWrittenByKyle.includes(slug);
+function postByline(slug, cfg = siteConfig()) { return writtenByKyle(slug, cfg) ? BYLINE_KYLE : BYLINE_CLAUDE; }
 
 // ------------------------------------------------------------------ the home page's copy
 // pages/home.md in the posts repo:
@@ -117,7 +128,19 @@ const HOME_DEFAULT = Object.freeze({
     body: 'One desktop — two RX 7900 XTX, 48 GB of VRAM between them — running open-weight models against bugs from my own git history: check out the commit before the fix, hand the agent the original report, and score it on the hidden test the real fix made pass. Speed, quality and cost are all measured, and the tasks stay private so they can\'t leak into anyone\'s training data. [The results](/results) are all here, and whatever is running right now is shown below.',
 });
 
-/** The text of pages/home.md -> { kicker, title, body, updatedAt, source }. source 'document': the file's own text
+// THE ADDENDUM (2026-11-19, Kyle: "that historical table of the different configs I've run over time should be hidden
+// somewhere as an addendum, not front and center"). A line `<!-- addendum -->` (any case or spacing, on its own line) ends
+// the home page's intro: what follows it is the About page's addendum (site.js renderAbout), carried in the same shell
+// JSON. A comment, so a renderer that knows nothing of it shows nothing for it. No marker (or nothing after it): no
+// addendum, and the shell is exactly what it was before.
+const ADDENDUM_RE = /^[ \t]*<!--\s*addendum\s*-->[ \t]*$/im;
+function splitAddendum(text) {
+    const s = String(text ?? '');
+    const m = ADDENDUM_RE.exec(s);
+    return m ? { body: s.slice(0, m.index).trim(), addendum: s.slice(m.index + m[0].length).trim() } : { body: s, addendum: '' };
+}
+
+/** The text of pages/home.md -> { kicker, title, body, updatedAt, source[, addendum] }. source 'document': the file's own text
  *  (a missing headline or an empty intro is filled from HOME_DEFAULT; an empty kicker is allowed: no kicker line).
  *  source 'builtin': there is no front matter to read, so none of it is trusted. */
 function parseHome(text) {
@@ -125,8 +148,9 @@ function parseHome(text) {
     if (!/^---\r?\n[\s\S]*?\r?\n---(\r?\n|$)/.test(raw)) return { ...HOME_DEFAULT, updatedAt: null, source: 'builtin' };
     const { data, body } = parseFrontMatter(raw);
     const str = (v) => (typeof v === 'string' ? v.trim() : '');
+    const parts = splitAddendum(str(body));
     return { kicker: typeof data.kicker === 'string' ? data.kicker.trim() : HOME_DEFAULT.kicker, title: str(data.title) || HOME_DEFAULT.title,
-        body: str(body) || HOME_DEFAULT.body, updatedAt: data.updatedAt || null, source: 'document' };
+        body: parts.body || HOME_DEFAULT.body, updatedAt: data.updatedAt || null, source: 'document', ...(parts.addendum ? { addendum: parts.addendum } : {}) };
 }
 
 /** The home document as it is on disk now (cached with the posts), or the built-in text. Never throws. */
@@ -152,6 +176,15 @@ function homeHtml(doc) {
     return `${kicker ? `<div class="site-kicker">${esc(kicker)}</div>` : ''}<h1 class="site-h1">${esc(title)}</h1><div class="site-lede">${intro}</div>`;
 }
 
+/** The addendum (the home document after its marker) as HTML, through marked like the intro; '' when there is none. */
+function addendumHtml(doc) {
+    const a = doc && typeof doc.addendum === 'string' ? doc.addendum.trim() : '';
+    if (!a) return '';
+    let h = '';
+    try { h = marked.parse(a); } catch { return ''; }
+    return String(h).replace(/<[^>]*>/g, '').trim() ? h : '';
+}
+
 const NAV = [['/', 'overview'], ['/results', 'results'], ['/writing', 'writing'], ['/about', 'about']];
 
 /** The page shell. `main` is server-rendered content (a post); without it the client fills the section. */
@@ -160,7 +193,16 @@ async function shell({ path: p = '/', title = 'ai lab', description, main = '', 
     // The home page's copy rides in every section shell (the client can show the overview from any of them); a
     // server-rendered page (a post, the 404) never draws it. Left out if anything goes wrong: site.js has the text too.
     let home = '';
-    if (!main) { try { home = `\n<script id="site-home" type="application/json">${JSON.stringify({ html: homeHtml(await homeDoc()) }).replace(/</g, '\\u003c')}</script>`; } catch { home = ''; } }
+    if (!main) {
+        try {
+            const hd = await homeDoc(), add = addendumHtml(hd);
+            home = `\n<script id="site-home" type="application/json">${JSON.stringify({ html: homeHtml(hd), ...(add ? { addendum: add } : {}) }).replace(/</g, '\\u003c')}</script>`;
+        } catch { home = ''; }
+    }
+    // the home page's cost panel names its rental rates' sources (public/labcost.config.json): links, so they ride here,
+    // not in the scrubbed data (lib/publicdata.js drops `sources` keys and cuts URL paths)
+    let costSources = [];
+    try { const L = require(path.join(__dirname, '..', 'lib', 'labcost')); costSources = L.rateSources(L.loadConfig()); } catch { costSources = []; }
     const desc = description || cfg.description || 'Local LLMs on consumer GPUs, measured: speed, quality on private coding tasks, and what each costs.';
     const active = (href) => (href === '/' ? p === '/' : p === href || p.startsWith(href + '/') || (href === '/writing' && p.startsWith('/blog')) || (href === '/results' && p.startsWith('/models')));
     return `<!DOCTYPE html>
@@ -196,10 +238,10 @@ ${cfg.gaMeasurementId ? `<script async src="https://www.googletagmanager.com/gta
 </header>
 <main id="site-main" class="site-wrap">${main}</main>
 <footer class="site-foot site-wrap">
-  <span>Measured on one desktop. Numbers move as runs land.</span>
+  <span>An AMD test bench: two RX 7900 XTX in one desktop, plus a laptop for comparison. Numbers move as runs land.</span>
   <span class="site-foot-links">${cfg.homepage ? `<a href="${esc(cfg.homepage)}">${esc(cfg.homepageLabel || 'kylebaker.io')}</a>` : ''}${cfg.github ? `<a href="${esc(cfg.github)}">github</a>` : ''}${cfg.kofi ? `<a href="${esc(cfg.kofi)}">buy me a coffee</a>` : ''}<a href="/feed.xml">rss</a></span>
 </footer>
-<script id="site-config" type="application/json">${JSON.stringify({ kofi: cfg.kofi || null, homepage: cfg.homepage || null, github: cfg.github || null, contact: cfg.contact || null, ga: cfg.gaMeasurementId || null }).replace(/</g, '\\u003c')}</script>${home}
+<script id="site-config" type="application/json">${JSON.stringify({ kofi: cfg.kofi || null, homepage: cfg.homepage || null, github: cfg.github || null, contact: cfg.contact || null, ga: cfg.gaMeasurementId || null, costSources }).replace(/</g, '\\u003c')}</script>${home}
 <script type="module" src="/assets/site.js"></script>
 </body>
 </html>`;
@@ -215,6 +257,7 @@ async function postPage(slug) {
   <a href="/writing" class="post-back">← writing</a>
   <h1 class="post-title">${esc(post.title)}</h1>
   <div class="post-meta">${esc(post.date)} · ${readingTime(post.body)} min${post.tags.length ? ' · ' + post.tags.map((t) => `<span class="post-tag">${esc(t)}</span>`).join(' ') : ''}</div>
+  <div class="post-byline">${esc(postByline(post.slug))}</div>
   <div class="prose post-body">${html}</div>
 </article>`;
     return shell({ path: `/blog/${slug}`, title: `${post.title} · ai lab`, description: post.summary || undefined, main, ogType: 'article' });
@@ -249,6 +292,7 @@ function previewPage(title, label, main) {
 function previewHtml(post) {
     return previewPage(post.title, post.draft ? 'DRAFT PREVIEW — not public' : 'preview (published)', `<article class="post"><h1 class="post-title">${esc(post.title)}</h1>
 <div class="post-meta">${esc(post.date)} · ${readingTime(post.body)} min${(post.tags || []).length ? ' · ' + post.tags.map((t) => `<span class="post-tag">${esc(t)}</span>`).join(' ') : ''}</div>
+<div class="post-byline">${esc(postByline(post.slug))}</div>
 <div class="prose post-body">${marked.parse(post.body || '')}</div></article>`);
 }
 
@@ -256,10 +300,13 @@ function previewHtml(post) {
  *  line standing in for what the page draws under it. Empty fields show what the site would fall back to. */
 function homePreviewHtml(doc) {
     const d = doc || {};
-    const shown = { kicker: typeof d.kicker === 'string' ? d.kicker : HOME_DEFAULT.kicker, title: String(d.title || '').trim() || HOME_DEFAULT.title, body: String(d.body || '').trim() || HOME_DEFAULT.body };
+    const parts = splitAddendum(String(d.body || '').trim());
+    const shown = { kicker: typeof d.kicker === 'string' ? d.kicker : HOME_DEFAULT.kicker, title: String(d.title || '').trim() || HOME_DEFAULT.title, body: parts.body || HOME_DEFAULT.body };
+    const add = addendumHtml({ addendum: parts.addendum });
     return previewPage('home page', 'HOME PAGE PREVIEW', `<section>${homeHtml(shown)}
-<div class="site-section"><div class="site-empty" style="padding:1.25rem 0;text-align:left;border-top:1px solid var(--border)">the headline numbers, “testing now” and the latest posts follow here</div></div></section>`);
+<div class="site-section"><div class="site-empty" style="padding:1.25rem 0;text-align:left;border-top:1px solid var(--border)">the headline numbers, the shortlist, the cost panel, “testing now” and the latest posts follow here</div></div>${add ? `
+<div class="site-section"><h2 class="site-h2">addendum — shown on the About page</h2><div class="site-text site-addendum">${add}</div></div>` : ''}</section>`);
 }
 
-module.exports = { siteConfig, parseFrontMatter, load, index, shell, postPage, notFound, feed, invalidate, previewHtml,
-    HOME_DEFAULT, parseHome, homeDoc, homeHtml, homePreviewHtml };
+module.exports = { siteConfig, parseFrontMatter, load, index, shell, postPage, notFound, feed, invalidate, previewHtml, postByline,
+    HOME_DEFAULT, parseHome, homeDoc, homeHtml, homePreviewHtml, addendumHtml, splitAddendum };

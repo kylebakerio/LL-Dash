@@ -247,3 +247,74 @@ test('home, preview: the unsaved copy as the site will show it; empty fields sho
     assert.match(post, /<article class="post"><h1 class="post-title">P<\/h1>/);
     assert.match(post, /<strong>b<\/strong>/);
 });
+
+// ---- the addendum (2026-11-19, Kyle: "that historical table of the different configs I've run over time should be hidden
+// somewhere as an addendum, not front and center"): a line `<!-- addendum -->` in pages/home.md ends the home page's
+// intro; what follows it is the About page's addendum. No marker: everything as before, byte for byte.
+const carriedAll = (shell) => { const m = /<script id="site-home" type="application\/json">([\s\S]*?)<\/script>/.exec(shell); return m ? JSON.parse(m[1]) : null; };
+test('home addendum: the marker ends the intro; the rest rides in the shell as the addendum, through marked', async () => {
+    setHome('---\ntitle: "T"\nkicker: "k"\n---\n\nThe intro.\n\n<!-- addendum -->\n\nHow the rig got here.\n\n| Since | Setup |\n|---|---|\n| Jul | two laptops |\n');
+    const doc = await posts.homeDoc();
+    assert.strictEqual(doc.body, 'The intro.');
+    assert.strictEqual(doc.addendum, 'How the rig got here.\n\n| Since | Setup |\n|---|---|\n| Jul | two laptops |');
+    const html = posts.homeHtml(doc);
+    assert.ok(html.includes('The intro.') && !html.includes('rig got here') && !html.includes('<table'));
+    const add = posts.addendumHtml(doc);
+    assert.match(add, /<p>How the rig got here\.<\/p>/);
+    assert.match(add, /<table>[\s\S]*<td>two laptops<\/td>/);
+    for (const p of ['/', '/about']) {
+        const j = carriedAll(await posts.shell({ path: p }));
+        assert.deepStrictEqual(Object.keys(j), ['html', 'addendum'], p);
+        assert.strictEqual(j.html, html);
+        assert.strictEqual(j.addendum, add);
+    }
+    // the marker's spelling: any case and spacing, on its own line; inside a paragraph it is not a marker
+    setHome('---\ntitle: "T"\n---\n\nIntro.\n  <!--Addendum-->  \nAfter.\n');
+    assert.deepStrictEqual([(await posts.homeDoc()).body, (await posts.homeDoc()).addendum], ['Intro.', 'After.']);
+    setHome('---\ntitle: "T"\n---\n\nIntro <!-- addendum --> inline.\n');
+    assert.strictEqual((await posts.homeDoc()).addendum, undefined);
+    setHome(null);
+});
+
+test('home addendum: no marker, or nothing after it -- the shell carries the intro alone, exactly as before', async () => {
+    setHome(DOC);
+    const doc = await posts.homeDoc();
+    assert.strictEqual('addendum' in doc, false);
+    assert.strictEqual(posts.addendumHtml(doc), '');
+    const j = carriedAll(await posts.shell({ path: '/' }));
+    assert.deepStrictEqual(Object.keys(j), ['html']);
+    assert.strictEqual(j.html, posts.homeHtml(doc));
+    setHome('---\ntitle: "T"\n---\n\nIntro.\n\n<!-- addendum -->\n\n   \n');
+    assert.deepStrictEqual(Object.keys(carriedAll(await posts.shell({ path: '/' }))), ['html']);
+    setHome(null);
+    assert.deepStrictEqual(Object.keys(carriedAll(await posts.shell({ path: '/' }))), ['html']);
+});
+
+test('home addendum: the editor preview shows it below the intro, marked as the About page\'s', () => {
+    const html = posts.homePreviewHtml({ title: 'T', kicker: 'k', body: 'Intro.\n\n<!-- addendum -->\n\nOld *table*.' });
+    assert.match(html, /<p>Intro\.<\/p>/);
+    assert.match(html, /addendum — shown on the About page[\s\S]*<p>Old <em>table<\/em>\.<\/p>/);
+    assert.ok(!/addendum — shown/.test(posts.homePreviewHtml({ title: 'T', kicker: 'k', body: 'Intro.' })));
+});
+
+test('site config in the shell: the cost panel\'s rate sources (https links), from public/labcost.config.json', async () => {
+    const shell = await posts.shell({ path: '/' });
+    const cfg = JSON.parse(/<script id="site-config" type="application\/json">([\s\S]*?)<\/script>/.exec(shell)[1]);
+    assert.ok(Array.isArray(cfg.costSources) && cfg.costSources.length >= 2);
+    for (const s of cfg.costSources) assert.ok(/^https:\/\//.test(s.url) && s.label, JSON.stringify(s));
+});
+
+test('home addendum: the editor round trip keeps it -- getHome hands the editor the whole document, so a save writes the marker and the addendum back', async () => {
+    const text = '---\ntitle: "T"\nkicker: "k"\nupdatedAt: 5\n---\n\nThe intro.\n\n<!-- addendum -->\n\nHow the rig got here.\n\n| Since | Setup |\n|---|---|\n| Jul | two laptops |\n';
+    setHome(text);
+    const ed = await repo.getHome();
+    assert.match(ed.body, /^The intro\.\n\n<!-- addendum -->\n\nHow the rig got here\./);
+    assert.match(ed.body, /\| Jul \| two laptops \|$/);
+    const back = posts.parseHome(repo.serializeHome({ title: ed.title, kicker: ed.kicker, body: ed.body }));
+    assert.strictEqual(back.body, 'The intro.');
+    assert.strictEqual(back.addendum, 'How the rig got here.\n\n| Since | Setup |\n|---|---|\n| Jul | two laptops |');
+    // no marker: the editor gets the intro exactly as before
+    setHome('---\ntitle: "T"\n---\n\nJust an intro.\n');
+    assert.strictEqual((await repo.getHome()).body, 'Just an intro.');
+    setHome(null);
+});

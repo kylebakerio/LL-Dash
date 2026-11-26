@@ -79,6 +79,28 @@ test('bonus: task metadata gives <id>+bonus its parent\'s, labelled; retired / h
     assert.deepEqual(M.skillsOf('t3'), ['edge-cases']);                           // an unknown tag is dropped
 });
 
+test('bonus: a bonus graded only at some prompt levels (extra_levels: [L3]) is no L2 problem, but its L3 problem keeps the metadata', (t) => {
+    // 2026-11-19 (Kyle: "the far right of every row is two gray unattempted questions"): two tasks run their extra test
+    // only at L3 (the test skips unless CODEBENCH_ORACLE_LEVEL is L3), so `<id>+bonus` at L2 could never be scored, yet
+    // it was in the problem list: a never-attempted column on every Solve map row.
+    const { root } = scene(t);
+    const d = path.join(root, 'tasks', 'r', 't8'); fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, 'task.yaml'), "id: t8\nrepo: /x\ntier_predicted: t1\ntimeout_s: 7200\nextra_tests:\n- test/extra_t8.test.js\nextra_levels: [L3]\nextra_skill: 'judgement'\n");
+    M.configure({ paths: { codebenchRoot: root } });
+    const meta = M.readTaskMeta();
+    assert.ok(meta.has('t8'));
+    assert.ok(!meta.has('t8+bonus'), 'an L3-only bonus is not an L2 problem');
+    assert.ok(meta.has('t1+bonus'));                                    // no extra_levels: the bonus is graded at every level
+    const l3 = M.metaOf(meta, 't8@L3+bonus');
+    assert.ok(l3 && l3.bonus, 'the L3 bonus problem keeps its metadata');
+    assert.equal(l3.parent, 't8@L3'); assert.equal(l3.level, 'L3'); assert.equal(l3.extra_skill, 'judgement');
+    const withL3 = M.withLevelProblems(meta, ['t8@L3+bonus', 't8@L3']);
+    assert.ok(withL3.has('t8@L3+bonus') && withL3.has('t8@L3') && !withL3.has('t8+bonus'));
+    assert.deepEqual(M.parseTaskYaml('id: z\nextra_tests:\n- a\nextra_levels: [L3]\n').extra_levels, ['L3']);
+    assert.deepEqual(M.parseTaskYaml('id: z\nextra_tests:\n- a\nextra_levels: [L3]   # runs only at L3\n').extra_levels, ['L3']);
+    assert.deepEqual(M.parseTaskYaml('id: z\nextra_tests:\n- a\nextra_levels:\n- L2\n- L3\n').extra_levels, ['L2', 'L3']);
+});
+
 test('bonus: solves per hour counts only results that carry the hours; nothing else changes', () => {
     const row = (task, status, wall, bonus) => ({ task, status, wall_s: wall, tokens_out: wall ? 100 : null, tool_calls: wall ? 5 : null, ...(bonus ? { bonus: true } : {}) });
     const s = (r) => ({ row: r, runs: [{ row: r }], attempts: 1, passes: r.status === 'pass' ? 1 : 0, credit: r.status === 'pass' ? 1 : 0 });
@@ -93,7 +115,8 @@ test('bonus: the public catalog keeps a bonus task\'s names and the skill tags (
         taskMeta: { 'x+bonus': { repo: 'r', tier: 't1', bonus: true, parent: 'x', label: 'x (bonus)', bonus_note: 'secret fix sha abc', skills: ['edge-cases'], probes: 'p' } } };
     const out = P.sanitizeCatalog(cat);
     assert.deepEqual(out.taskMeta['x+bonus'], { repo: 'r', tier: 't1', bonus: true, parent: 'x', label: 'x (bonus)', skills: ['edge-cases'] });
-    assert.deepEqual(out.skillTags, { 'edge-cases': 'boundaries' });
+    // the tag names stay; their definitions are the public site's own (lib/publicdata.js PUBLIC_SKILL_TAGS, 2026-11-20), never the catalog's text
+    assert.deepEqual(out.skillTags, { 'edge-cases': P.PUBLIC_SKILL_TAGS['edge-cases'] });
     assert.ok(!/secret|"p"/.test(JSON.stringify(out)));
 });
 

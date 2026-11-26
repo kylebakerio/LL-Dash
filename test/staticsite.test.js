@@ -237,6 +237,9 @@ test('snapshot manifest: stats as server.js computes them, model files by key, l
     assert.equal(new Set(Object.values(m.models)).size, 3);
     assert.deepEqual(m.live, { at: 1690, running: [{ dir: 'bat-1', runner: 'opencode', lane: 'local-gpu', task: 't', tasks: 3, done: 1, solved: 1, model: 'A Q4' }] });
     assert.equal(S.snapshotManifest({ builtAt: 1, catalog, live: null, modelKeys: [] }).live, null);
+    // the home summary (2026-11-19): its file when the build has one, else none (static-mode answers 404)
+    assert.equal(m.home, undefined);
+    assert.equal(S.snapshotManifest({ builtAt: 1, catalog, live: null, modelKeys: [], home: true }).home, '/data/home.json');
 });
 
 test('content hash: blind to build stamps and the live record, not to data', () => {

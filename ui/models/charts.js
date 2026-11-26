@@ -9,8 +9,8 @@
 //   - status colours are reserved and never used as series colours.
 //   - a legend is always present for >= 2 series; identity is never colour-alone.
 
-import { SERIES, STATUS_COLOR, HIGHLIGHT, ladderStepText } from '../shared/leaderboard.js';
-import { esc, answeredLines, answeredCategory, unfinishedLines, unfinishedCategory, specialPassNotes, SPECIAL_PASS_FILL, SPECIAL_PASS_EDGE, UNFINISHED_FILL, UNFINISHED_HATCH, PASS_AT_CAP_NOTE } from '../benchmarks/util.js';
+import { SERIES, STATUS_COLOR, HIGHLIGHT, ladderStepText, bugsText } from '../shared/leaderboard.js';
+import { esc, answeredLines, answeredCategory, unfinishedLines, unfinishedCategory, specialPassNotes, conditionalCategory, conditionalPassNote, SPECIAL_PASS_FILL, SPECIAL_PASS_EDGE, UNFINISHED_FILL, UNFINISHED_HATCH, PASS_AT_CAP_NOTE } from '../benchmarks/util.js';
 import { filterLines, lineLook } from './prefill.js';
 
 // Read once: the label painters run every frame under pan/zoom.
@@ -726,6 +726,13 @@ export function qualityLadder(canvasId, rungs, onPick, opts = {}) {
         rate: p.y, cost: p.x, lo: p.lo, hi: p.hi, step: p.step, n: p.n, $row: p }));
     const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
     const inside = (bx, A) => bx.x >= A.left && bx.x + bx.w <= A.right && bx.y >= A.top && bx.y + bx.h <= A.bottom;
+    // names and step labels are faint by default; only the hovered or tapped rung -- its
+    // name, its rails, its step labels -- reads at full strength (2026-11-01, Kyle: "the
+    // labels should be very faint and only highlight for whichever node is being hovered
+    // (or clicked/tapped)"). A tap lights a rung; a second tap on the same one opens it.
+    // Mouse hover lights it too, so a click there always opens (the old behaviour).
+    let activeKey = null, lastPointerType = 'mouse';
+    const setActive = (k) => { if (k === activeKey) return false; activeKey = k; if (c) c.update('none'); return true; };
     const ladder = {
         id: 'ladderRails',
         beforeDatasetsDraw(chart) {
@@ -747,10 +754,12 @@ export function qualityLadder(canvasId, rungs, onPick, opts = {}) {
                 }
                 ctx.stroke();
             });
-            ctx.globalAlpha = 1; ctx.lineWidth = 2;
+            ctx.lineWidth = 2;
             for (let i = 1; i < data.length; i++) {
                 const a = meta[i - 1], b = meta[i], s = data[i].step;
                 if (!a || !b || !s) continue;
+                const touch = activeKey && (data[i].key === activeKey || data[i - 1].key === activeKey);
+                ctx.globalAlpha = activeKey ? (touch ? 0.95 : 0.22) : 1;
                 ctx.strokeStyle = tone(s); ctx.setLineDash(s.noise ? [4, 3] : []);
                 ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
             }
@@ -804,10 +813,12 @@ export function qualityLadder(canvasId, rungs, onPick, opts = {}) {
                     const ex = best.side === 'r' ? best.x : best.x + best.w;
                     ctx.beginPath(); ctx.moveTo(m.x + (best.side === 'r' ? 5 : -5), m.y); ctx.lineTo(ex, best.y + h / 2); ctx.stroke();
                 }
-                const gold = isHl(p.$row);
+                const gold = isHl(p.$row), on = p.key === activeKey;
+                ctx.globalAlpha = gold || on ? 1 : (activeKey ? 0.14 : 0.45);
                 ctx.fillStyle = HALO; ctx.fillRect(best.x, best.y, best.w, best.h);
-                if (gold) { ctx.strokeStyle = GOLD; ctx.lineWidth = 1; ctx.setLineDash([]); ctx.strokeRect(best.x - 1.5, best.y - 0.5, best.w + 3, best.h + 1); }
-                ctx.fillStyle = gold ? GOLD : NAME; ctx.fillText(text, best.x + 1, best.y + h / 2);
+                if (gold || on) { ctx.strokeStyle = gold ? GOLD : RUNG; ctx.lineWidth = 1; ctx.setLineDash([]); ctx.strokeRect(best.x - 1.5, best.y - 0.5, best.w + 3, best.h + 1); }
+                ctx.fillStyle = gold ? GOLD : on ? '#f1f3f8' : NAME; ctx.fillText(text, best.x + 1, best.y + h / 2);
+                ctx.globalAlpha = 1;
                 placed.push(best); boxes.push({ ...best, key: p.key });
             }
             // step labels beside the middle of each rail, only where they cover nothing
@@ -829,8 +840,11 @@ export function qualityLadder(canvasId, rungs, onPick, opts = {}) {
                         if (at) break;
                     }
                     if (!at) continue;
+                    const onRail = activeKey && (data[i].key === activeKey || data[i - 1].key === activeKey);
+                    ctx.globalAlpha = activeKey ? (onRail ? 1 : 0.12) : 0.55;
                     ctx.fillStyle = HALO; ctx.fillRect(at.x, at.y, at.w, at.h);
                     ctx.fillStyle = tone(s); ctx.fillText(text, at.x + 1, at.y + h / 2);
+                    ctx.globalAlpha = 1;
                     placed.push(at);
                 }
             }
@@ -881,15 +895,31 @@ export function qualityLadder(canvasId, rungs, onPick, opts = {}) {
         plugins: [ladder],
     });
     if (c) { panZoom(c); oneReadout(c); }
-    // one tap handler: a name opens its model, so does a point; anywhere else only moves the tooltip
-    if (c && onPick) {
-        c.canvas.onclick = (e) => {
-            const r = c.canvas.getBoundingClientRect();
-            const x = e.clientX - r.left, y = e.clientY - r.top;
-            const nm = (c.$ladderNames || []).find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
-            if (nm) { onPick(nm.key, e); return; }
-            const els = c.getElementsAtEventForMode(e, 'nearest', { intersect: true }, false);
-            if (els.length) pick(els[0].index, e);
+    // hover lights a rung; the first tap lights it too, the second opens its details
+    // (2026-11-01, Kyle: highlight "whichever node is being hovered (or clicked/tapped)").
+    // A mouse hover lights the rung before the click lands, so clicking still opens directly.
+    const keyAt = (e) => {
+        const r = c.canvas.getBoundingClientRect();
+        const x = e.clientX - r.left, y = e.clientY - r.top;
+        const nm = (c.$ladderNames || []).find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
+        if (nm) return nm.key;
+        const els = c.getElementsAtEventForMode(e, 'nearest', { intersect: true }, false);
+        if (els.length) return data[els[0].index].key;
+        let near = null, bd = 9;   // a touch lands near a point, rarely exactly on one
+        c.getDatasetMeta(0).data.forEach((m, i) => { const d = Math.hypot(m.x - x, m.y - y); if (d < bd) { bd = d; near = data[i].key; } });
+        return near;
+    };
+    if (c) {
+        c.canvas.addEventListener('pointerdown', (e) => { lastPointerType = e.pointerType || 'mouse'; }, true);
+        c.canvas.onmousemove = (e) => { if (e.pointerType && e.pointerType !== 'mouse') return; lastPointerType = 'mouse'; setActive(keyAt(e)); };
+        c.canvas.onmouseleave = () => setActive(null);
+        if (onPick) c.canvas.onclick = (e) => {
+            const key = keyAt(e);
+            if (!key) { setActive(null); return; }
+            if (lastPointerType === 'touch' || lastPointerType === 'pen') { if (activeKey === key) onPick(key, e); else setActive(key); return; }
+            setActive(key);
+            const i = data.findIndex((d) => d.key === key);
+            if (i >= 0) pick(i, e);
         };
     }
     return c;
@@ -1047,7 +1077,9 @@ export function taskGrid(canvasId, rows, allTasks, onPick, opts = {}) {
         const t = r.tasks && r.tasks[task];
         const u = r.unfinished && r.unfinished[task];
         if (!t && u) return { ...UNFINISHED, t: unfinishedCategory(u), unfinished: u, unfinishedOnly: true };
-        const o = cellOf(r, task);
+        const o0 = cellOf(r, task);
+        // a composite's bugs fixed over its scored runs (2026-11-25), in the hover with its denominator: "fail · 23/27 bugs ... fixed"
+        const o = t && !t.excluded && t.bugs && t.bugs.of > 0 && o0.t ? { ...o0, t: `${o0.t} · ${bugsText(t.bugs)} fixed` } : o0;
         if (!t || (!t.answered && !u)) return o;
         return { ...o, ...(t.answered ? { answered: t.answered } : {}), ...(u ? { unfinished: u, t: `${o.t} · another run: ${unfinishedCategory(u)}` } : {}) };
     };
@@ -1068,21 +1100,35 @@ export function taskGrid(canvasId, rows, allTasks, onPick, opts = {}) {
             if (t.credit >= 1) {
                 // DARK GREEN (2026-10-19, Kyle): passed under special conditions -- the run hit the time limit (pass*), or
                 // its question was answered with the original prompt (a re-send at the end of the run, or a continuation)
-                // and then it passed. One look; the hover names the condition(s). The lab adds the wall clock of a pass*.
+                // and then it passed, or (2026-11-22) a stamped CONDITIONAL pass: it failed, ended offering more, was answered
+                // "Yes, please do so." and the follow-up passed -- counted like the rest. One look; the hover names the
+                // condition(s). The lab adds the wall clock of a pass*.
                 const notes = specialPassNotes(t);
                 if (notes.length) return { c: SPECIAL_PASS_FILL, specialPass: true, t: `${t.status === 'pass*' ? 'pass*' : 'pass'} — ${notes.join('; ')}`,
                     ...(t.status === 'pass*' ? { atCap: true } : {}),
+                    ...(t.conditional && t.conditional.passed > 0 ? { conditional: t.conditional, conditionalFailing: 0 } : {}),
                     ...(t.status === 'pass*' && !opts.publicSite && Number(t.wall_s) > 0 ? { capWall: Number(t.wall_s) } : {}) };
                 return OUTCOME.pass;
             }
+            // CONDITIONAL (2026-11-21, Kyle): a failing run answered "Yes, please do so." to the offer it ended on, in a follow-up
+            // of its own (lib/models.js conditionalOfRuns). Its note joins the hover. Stamped (2026-11-22) it is one of the
+            // cell's passes (counted); a pending one is still a fail here until tools/conditional-verdict.py stamps it.
+            const failing = Math.max(0, (t.attempts || 0) - (t.passes || 0));
+            const cnote = t.conditional ? conditionalCategory(t.conditional, failing) : '';
+            const cmark = cnote ? { conditional: t.conditional, conditionalFailing: failing } : {};
             if (t.credit > 0) {
                 const txt = t.cellText || `passed ${t.passes} of ${t.attempts} ${opts.unit || 'runs'}`;
-                return { c: OUTCOME.pass.c, t: an ? `${txt} — ${answeredCategory(an, an.passed > 0 ? 'passed' : 'failed')}` : txt };
+                const tt = an ? `${txt} — ${answeredCategory(an, an.passed > 0 ? 'passed' : 'failed')}` : txt;
+                return { c: OUTCOME.pass.c, t: cnote ? `${tt} — ${cnote}` : tt, ...cmark };
             }
             const oc = t.status === 'TIMEOUT' ? OUTCOME.TIMEOUT : OUTCOME.fail;
             // answered and then failed: an ordinary fail; the hover says it was answered
             const base = t.cellText ? `${oc.t} — ${t.cellText}` : oc.t;
-            return { c: oc.c, t: an ? `${base} — ${answeredCategory(an, 'failed')}` : base };
+            const tt = an ? `${base} — ${answeredCategory(an, 'failed')}` : base;
+            // a PENDING conditional pass on a failing cell (not stamped yet): the special-pass dark green (and its light edge,
+            // askPainter); a fail until stamped
+            if (conditionalPassNote(t)) return { c: SPECIAL_PASS_FILL, conditionalPass: true, t: `${tt} — ${cnote}`, ...cmark };
+            return { c: oc.c, t: cnote ? `${tt} — ${cnote}` : tt, ...cmark };
         }
         return OUTCOME[t.status] || { c: STATUS_COLOR.fail || '#f87171', t: t.status || 'fail' };
     };
@@ -1200,10 +1246,12 @@ export function taskGrid(canvasId, rows, allTasks, onPick, opts = {}) {
             const t = r.tasks && r.tasks[task];
             const u = !t && r.unfinished && r.unfinished[task];
             const ans = specialPassNotes(t).length > 0;
-            if (!u && !ans) return;
+            // a failing cell that passed conditionally, not stamped yet (cellOf: the dark-green fill) gets the same light edge
+            const cond = !!(t && !(t.credit > 0) && conditionalPassNote(t));
+            if (!u && !ans && !cond) return;
             const { left, top, w, height } = box(chart, ri, col);
             if (w < 6 || height <= 0) return;
-            if (ans) { ctx.lineWidth = 1; ctx.strokeStyle = SPECIAL_PASS_EDGE; ctx.strokeRect(left + 1.5, top + 1.5, w - 3, height - 3); return; }
+            if (ans || cond) { ctx.lineWidth = 1; ctx.strokeStyle = SPECIAL_PASS_EDGE; ctx.strokeRect(left + 1.5, top + 1.5, w - 3, height - 3); return; }
             ctx.save();
             ctx.beginPath(); ctx.rect(left, top, w, height); ctx.clip();
             ctx.strokeStyle = UNFINISHED_HATCH; ctx.lineWidth = 1;

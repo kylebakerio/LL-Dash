@@ -23,7 +23,7 @@ const ASSET_FILES = [
     ...['site.css', 'site.js', 'live.js', 'ga.js'].map((f) => [`assets/${f}`, `public/assets/${f}`]),
     ...STATIC_ONLY.map((f) => [f, `public/${f}`]),
     ...['tailwind.css', 'fonts.css', 'chart.js', 'marked.min.js'].map((f) => [`vendor/${f}`, `vendor/${f}`]),
-    ...['ui/shared/theme.js', 'ui/shared/modelname.js', 'ui/shared/ctxlabel.js', 'ui/shared/poll.js', 'ui/shared/leaderboard.js', 'ui/shared/todos.js', 'ui/shared/loadbar.js', 'ui/benchmarks/util.js', 'ui/benchmarks/transcript.js',
+    ...['ui/shared/theme.js', 'ui/shared/modelname.js', 'ui/shared/ctxlabel.js', 'ui/shared/poll.js', 'ui/shared/leaderboard.js', 'ui/shared/curated.js', 'ui/shared/todos.js', 'ui/shared/loadbar.js', 'ui/benchmarks/util.js', 'ui/benchmarks/transcript.js',
         'ui/models/index.js', 'ui/models/charts.js', 'ui/models/detail.js', 'ui/models/task.js', 'ui/models/prefill.js'].map((f) => [f, f]),
 ];
 // The site's icons (2026-10-22): written at the build's ROOT, unversioned, where browsers look for them (server.js
@@ -327,13 +327,15 @@ function liveRecord(live) {
 }
 
 /** /snapshot.json: the one file the page reads first. Small things inline, big things by path. */
-function snapshotManifest({ builtAt, catalog, posts, live, modelKeys, contentHash }) {
+// `home`: the build has data/home.json (the home page's shortlist and cost panel, 2026-11-19); without it the manifest
+// names none and static-mode answers /api/home with 404 (the page then leaves those panels out).
+function snapshotManifest({ builtAt, catalog, posts, live, modelKeys, contentHash, home }) {
     const models = {};
     for (const k of modelKeys || []) models[k] = '/' + modelFile(k);
     return {
         v: 1, builtAt, generatedAt: (catalog && catalog.generatedAt) || builtAt, contentHash: contentHash || null,
         stats: statsFromCatalog(catalog), posts: posts || [], live: liveRecord(live),
-        catalog: '/data/catalog.json', models,
+        catalog: '/data/catalog.json', models, ...(home ? { home: '/data/home.json' } : {}),
     };
 }
 
@@ -415,7 +417,11 @@ const LEAK_ANYWHERE = [
 const LEAK_DATA_KEYS = ['story', 'probes', 'weak_model_failure', 'incident_date', 'sources', 'prompt', 'prompts', 'transcript', 'transcript_tail', 'patch', 'diff',
     'stderrTail', 'stdout', 'stderr', 'env', 'environment', 'token', 'password', 'ssh', 'user_note',
     // runs that asked (lib/publicdata.js, 2026-10-19): the question texts and notes stay in the lab
-    'askedAnswerable', 'answeredNotes', 'unfinishedNotes', 'unfinishedRuns'];
+    'askedAnswerable', 'answeredNotes', 'unfinishedNotes', 'unfinishedRuns',
+    // the kernel a run ran on (lib/publicdata.js, 2026-11-20): a private diagnostic
+    'kernel', 'server_kernel', 'kernel_source', 'kernel_backfill',
+    // the JSON config a server was launched with (lib/publicdata.js, 2026-11-22): local paths and env knobs
+    'launch_config'];
 
 /** Private material in one output file -> [{ what, sample }]. `isData` = a JSON data file (keys checked too). */
 function leakScan(name, text, { isData = /\.json$/.test(name) } = {}) {
