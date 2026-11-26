@@ -386,3 +386,7 @@ vendor/                  Chart.js, marked, prebuilt Tailwind CSS, inlined fonts
   the fixed `/data/models` scan, and the hard-coded paths in
   `bench-tools/depth_sweep.py`. [TOPOLOGY.md](TOPOLOGY.md) ("Still
   machine-specific") has the full list.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Files in `vendor/` keep their own licenses: Chart.js, marked and Tailwind CSS are MIT, and the Inter and JetBrains Mono fonts inlined in `vendor/fonts.css` are under the SIL Open Font License 1.1.
